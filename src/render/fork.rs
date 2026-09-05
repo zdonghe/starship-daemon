@@ -65,12 +65,8 @@ pub(super) fn render_miss(
     }
 
     if let Some(dir) = bust_dir {
-        let _ = std::fs::remove_dir_all(&dir);
-        if let Some(parent) = dir.parent() {
-            let _ = std::fs::remove_dir(parent);
-            if let Some(grandparent) = parent.parent() {
-                let _ = std::fs::remove_dir(grandparent);
-            }
+        if let Some(bust_root) = dir.parent().and_then(Path::parent) {
+            let _ = std::fs::remove_dir_all(bust_root);
         }
     }
     rendered

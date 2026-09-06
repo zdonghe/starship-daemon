@@ -22,7 +22,7 @@ stock = ["dep:starship"]
 
 [dependencies]
 starship = { version = "1", default-features = false, optional = true }
-starship-fork = { package = "starship", git = "https://github.com/zdonghe/starship", rev = "00aea6cadcc5d2e7ebd9fad45cea49f75eedc16d", default-features = false, optional = true }
+starship-fork = { package = "starship", git = "https://github.com/zdonghe/starship", rev = "3d0bccb7", default-features = false, optional = true }
 toml = "1"
 lru = "0.12"
 
@@ -40,6 +40,10 @@ required-features = ["fork"]
 
 [[test]]
 name = "render_reuse_fresh"
+required-features = ["fork"]
+
+[[test]]
+name = "render_git_ops"
 required-features = ["fork"]
 
 [profile.release]

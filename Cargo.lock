@@ -3654,7 +3654,7 @@ dependencies = [
 [[package]]
 name = "starship"
 version = "1.26.0"
-source = "git+https://github.com/zdonghe/starship?rev=00aea6cadcc5d2e7ebd9fad45cea49f75eedc16d#00aea6cadcc5d2e7ebd9fad45cea49f75eedc16d"
+source = "git+https://github.com/zdonghe/starship?rev=3d0bccb7#3d0bccb7c7f59d0a1438ee905ea079e8a7e0e0a3"
 dependencies = [
  "clap",
  "clap_complete",
@@ -3712,7 +3712,7 @@ version = "0.1.0"
 dependencies = [
  "lru",
  "starship 1.26.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "starship 1.26.0 (git+https://github.com/zdonghe/starship?rev=00aea6cadcc5d2e7ebd9fad45cea49f75eedc16d)",
+ "starship 1.26.0 (git+https://github.com/zdonghe/starship?rev=3d0bccb7)",
  "tempfile",
  "toml 1.1.4+spec-1.1.0",
 ]

@@ -7,10 +7,7 @@ use starship::formatter::StringFormatter;
 use starship::formatter::VariableHolder;
 use starship::print::{ModuleCache, get_prompt_with_cache};
 
-use super::{
-    CachedValue, RenderContext, bust_for_version, make_bust_dir, prepare_ctx, save_repo_cache,
-    trim_prompt,
-};
+use super::{CachedValue, RenderContext, prepare_ctx, save_repo_cache, trim_prompt};
 use crate::cache::CacheKey;
 
 pub(super) fn render_miss(
@@ -23,24 +20,15 @@ pub(super) fn render_miss(
 ) -> String {
     let resolved_gd = git_dir.map(Path::to_path_buf);
 
-    let (key, current_dir, bust_dir, segments) = match lru.pop_entry(full_key) {
-        Some((key, entry)) => (key, ctx.cwd.clone(), None, Some(entry.segments)),
+    let (key, segments) = match lru.pop_entry(full_key) {
+        Some((key, entry)) => (key, Some(entry.segments)),
         None => {
-            let (current_dir, bust_dir) = match resolved_gd {
-                Some(ref gd) => {
-                    let bust = make_bust_dir(
-                        gd,
-                        bust_for_version(full_key.watcher_version, full_key.config_mtime),
-                    );
-                    (bust.clone(), Some(bust))
-                }
-                None => (ctx.cwd.clone(), None),
-            };
-            (full_key.clone(), current_dir, bust_dir, None)
+            super::bust_repo_status_if_needed(resolved_gd.as_deref(), full_key.watcher_version);
+            (full_key.clone(), None)
         }
     };
 
-    let (sctx, fmt) = prepare_and_resolve(resolved_gd.as_deref(), &current_dir, ctx, config);
+    let (sctx, fmt) = prepare_and_resolve(resolved_gd.as_deref(), ctx, config);
     let segments = match segments {
         Some(seg) => seg,
         None => {
@@ -64,11 +52,6 @@ pub(super) fn render_miss(
         save_repo_cache(gd, sctx);
     }
 
-    if let Some(dir) = bust_dir {
-        if let Some(bust_root) = dir.parent().and_then(Path::parent) {
-            let _ = std::fs::remove_dir_all(bust_root);
-        }
-    }
     rendered
 }
 
@@ -116,11 +99,10 @@ fn populate_cache(context: &starship::context::Context, format_str: &str, cache:
 
 fn prepare_and_resolve(
     resolved_gd: Option<&Path>,
-    current_dir: &Path,
     ctx: &RenderContext,
     config: &toml::Table,
 ) -> (starship::context::Context<'static>, String) {
-    let sctx = prepare_ctx(resolved_gd, current_dir, ctx, config);
+    let sctx = prepare_ctx(resolved_gd, ctx, config);
     let fmt = expand_all(&sctx);
     (sctx, fmt)
 }
@@ -135,7 +117,7 @@ mod tests {
 
     use super::*;
     use crate::cache::{compute_cache_key, current_minute};
-    use crate::render::{BustDir, clear_repo_cache, render_cached, render_prompt_with_config};
+    use crate::render::{clear_repo_cache, render_cached, render_prompt_with_config};
 
     fn test_ctx(cwd: &Path) -> starship::context::Context<'static> {
         let mut p = starship::context::Properties::default();
@@ -254,7 +236,7 @@ mod tests {
         let key = compute_cache_key(cwd.path(), "vi", 120, 0, 0);
 
         let mut lru = LruCache::new(NonZeroUsize::new(256).unwrap());
-        let expected = render_prompt_with_config(&ctx, None, &cfg, BustDir::Fresh);
+        let expected = render_prompt_with_config(&ctx, None, &cfg);
         let got = render_cached(&ctx, None, &cfg, &key, &mut lru);
         assert_eq!(got, expected);
 
@@ -504,7 +486,7 @@ mod tests {
         };
         let cfg = toml! { add_newline = false };
 
-        let (sctx_cached, fmt) = prepare_and_resolve(None, cwd.path(), &ctx, &cfg);
+        let (sctx_cached, fmt) = prepare_and_resolve(None, &ctx, &cfg);
         let mut segments = ModuleCache::new();
         populate_cache(&sctx_cached, &fmt, &mut segments);
         assert!(
@@ -512,7 +494,7 @@ mod tests {
             "default $all config must produce cached segments"
         );
 
-        let (sctx_live, fmt_live) = prepare_and_resolve(None, cwd.path(), &ctx, &cfg);
+        let (sctx_live, fmt_live) = prepare_and_resolve(None, &ctx, &cfg);
         let out_cached = trim_prompt(&get_prompt_with_cache(&sctx_cached, &segments, &fmt));
         let out_live = trim_prompt(&get_prompt_with_cache(
             &sctx_live,

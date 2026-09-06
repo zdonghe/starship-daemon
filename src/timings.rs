@@ -7,7 +7,9 @@ use starship::formatter::{StringFormatter, VariableHolder};
 
 use crate::cache;
 use crate::daemon::DaemonState;
-use crate::render::{self, BustDir, RenderContext};
+use crate::render::{self, RenderContext};
+#[cfg(not(feature = "fork"))]
+use crate::render::BustDir;
 use crate::{MAX_TOTAL_LEN, ParsedRequest, RequestKind, find_git_dir};
 
 struct ModuleTiming {
@@ -219,6 +221,15 @@ pub(crate) fn build_report(state: &mut DaemonState, req: &ParsedRequest) -> Stri
     let hit = timed_hit_sample(state, &key, &ctx);
 
     render::clear_repo_cache();
+    #[cfg(feature = "fork")]
+    let (_cold_out, cold) = time_it(|| {
+        render::render_prompt_with_config(
+            &ctx,
+            git_dir.as_deref(),
+            &state.cached_config,
+        )
+    });
+    #[cfg(not(feature = "fork"))]
     let (_cold_out, cold) = time_it(|| {
         render::render_prompt_with_config(
             &ctx,
@@ -227,6 +238,15 @@ pub(crate) fn build_report(state: &mut DaemonState, req: &ParsedRequest) -> Stri
             BustDir::Fresh,
         )
     });
+    #[cfg(feature = "fork")]
+    let (_warm_out, warm) = time_it(|| {
+        render::render_prompt_with_config(
+            &ctx,
+            git_dir.as_deref(),
+            &state.cached_config,
+        )
+    });
+    #[cfg(not(feature = "fork"))]
     let (_warm_out, warm) = time_it(|| {
         render::render_prompt_with_config(
             &ctx,
@@ -247,6 +267,9 @@ pub(crate) fn build_report(state: &mut DaemonState, req: &ParsedRequest) -> Stri
     );
     report.push_str(&render_path_rows(cold, warm, lru));
 
+    #[cfg(feature = "fork")]
+    let sctx = render::prepare_ctx(git_dir.as_deref(), &ctx, &state.cached_config);
+    #[cfg(not(feature = "fork"))]
     let sctx = render::prepare_ctx(git_dir.as_deref(), &cwd, &ctx, &state.cached_config);
     let mods = collect_module_timings(&sctx);
     report.push_str(&module_table_rows(mods));

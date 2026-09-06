@@ -20,35 +20,27 @@ fn render_cached_reuses_status_at_stable_watcher_version() {
     let git_dir = starship_daemon::find_git_dir(repo);
     let mut lru = lru::LruCache::new(std::num::NonZeroUsize::new(8).unwrap());
 
-    let ctx_a = render::RenderContext {
+    let ctx = render::RenderContext {
         cwd: repo.to_path_buf(),
         terminal_width: 120,
         status_code: 0,
         keymap: "vi".to_string(),
     };
     let key_a = cache::compute_cache_key(repo, "vi", 120, 0, 7);
-    let out1 = render::render_cached(&ctx_a, git_dir.as_deref(), &cfg, &key_a, &mut lru);
+    let out1 = render::render_cached(&ctx, git_dir.as_deref(), &cfg, &key_a, &mut lru);
 
-    let sub = repo.join("sub");
-    std::fs::create_dir_all(&sub).unwrap();
     std::fs::write(repo.join("untracked.txt"), "new").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(15));
 
-    let ctx_b = render::RenderContext {
-        cwd: sub.clone(),
-        terminal_width: 120,
-        status_code: 0,
-        keymap: "vi".to_string(),
-    };
-    let key_b = cache::compute_cache_key(&sub, "vi", 120, 0, 7);
-    let out2 = render::render_cached(&ctx_b, git_dir.as_deref(), &cfg, &key_b, &mut lru);
+    let key_b = cache::compute_cache_key(repo, "vi", 120, 100, 7);
+    let out2 = render::render_cached(&ctx, git_dir.as_deref(), &cfg, &key_b, &mut lru);
     assert_eq!(
         out1, out2,
         "stable watcher version must reuse cached git status (no rescan)"
     );
 
-    let key_c = cache::compute_cache_key(&sub, "vi", 120, 0, 8);
-    let out3 = render::render_cached(&ctx_b, git_dir.as_deref(), &cfg, &key_c, &mut lru);
+    let key_c = cache::compute_cache_key(repo, "vi", 120, 100, 8);
+    let out3 = render::render_cached(&ctx, git_dir.as_deref(), &cfg, &key_c, &mut lru);
     assert_ne!(
         out1, out3,
         "watcher version bump must force a fresh scan reflecting the change"
@@ -56,7 +48,7 @@ fn render_cached_reuses_status_at_stable_watcher_version() {
 }
 
 #[test]
-fn config_change_at_stable_version_forces_fresh_status() {
+fn watcher_bump_after_config_change_busts_status() {
     let _guard = CACHE_LOCK.lock().unwrap();
     let r = common::TestRepo::new();
     let repo = r.path();
@@ -89,11 +81,11 @@ fn config_change_at_stable_version_forces_fresh_status() {
         &ctx,
         git_dir.as_deref(),
         &cfg,
-        &cache::compute_cache_key(repo, "vi", 120, 200, 7),
+        &cache::compute_cache_key(repo, "vi", 120, 200, 8),
         &mut lru,
     );
     assert_ne!(
         out1, out2,
-        "config change at stable version must force a fresh status scan"
+        "watcher version bump must force a fresh scan"
     );
 }

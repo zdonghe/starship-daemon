@@ -16,7 +16,7 @@ fn render_ctx(repo: &Path) -> render::RenderContext {
 }
 
 fn render(repo: &Path, git_dir: Option<&Path>, cfg: &toml::Table) -> String {
-    render::render_prompt_with_config(&render_ctx(repo), git_dir, cfg, render::BustDir::Fresh)
+    render::render_prompt_with_config(&render_ctx(repo), git_dir, cfg)
 }
 
 #[test]
@@ -29,7 +29,6 @@ fn render_output_reflects_git_status_changes() {
         &render_ctx(r.path()),
         git_dir.as_deref(),
         &cfg,
-        render::BustDir::Fresh,
     );
     assert!(!out1.is_empty(), "first render should produce output");
 
@@ -39,7 +38,6 @@ fn render_output_reflects_git_status_changes() {
         &render_ctx(r.path()),
         git_dir.as_deref(),
         &cfg,
-        render::BustDir::Fresh,
     );
     assert!(!out2.is_empty());
     assert_ne!(out1, out2, "render output should change after file create");
@@ -50,7 +48,6 @@ fn render_output_reflects_git_status_changes() {
         &render_ctx(r.path()),
         git_dir.as_deref(),
         &cfg,
-        render::BustDir::Fresh,
     );
     assert!(!out3.is_empty());
     assert_ne!(out2, out3, "render output should change after git add");
@@ -61,7 +58,6 @@ fn render_output_reflects_git_status_changes() {
         &render_ctx(r.path()),
         git_dir.as_deref(),
         &cfg,
-        render::BustDir::Fresh,
     );
     assert!(!out4.is_empty());
 }
@@ -74,9 +70,9 @@ fn render_output_is_deterministic() {
 
     let git_dir = starship_daemon::find_git_dir(r.path());
     let out1 =
-        render::render_prompt_with_config(&ctx, git_dir.as_deref(), &cfg, render::BustDir::Fresh);
+        render::render_prompt_with_config(&ctx, git_dir.as_deref(), &cfg);
     let out2 =
-        render::render_prompt_with_config(&ctx, git_dir.as_deref(), &cfg, render::BustDir::Fresh);
+        render::render_prompt_with_config(&ctx, git_dir.as_deref(), &cfg);
     assert_eq!(out1, out2, "same inputs should produce same render output");
 }
 
@@ -88,8 +84,8 @@ fn render_auto_finds_git_dir_when_none_passed() {
 
     let git_dir = starship_daemon::find_git_dir(r.path());
     let explicit =
-        render::render_prompt_with_config(&ctx, git_dir.as_deref(), &cfg, render::BustDir::Fresh);
-    let auto = render::render_prompt_with_config(&ctx, None, &cfg, render::BustDir::Fresh);
+        render::render_prompt_with_config(&ctx, git_dir.as_deref(), &cfg);
+    let auto = render::render_prompt_with_config(&ctx, None, &cfg);
     assert!(!auto.is_empty(), "auto-find fallback should produce output");
     assert_eq!(
         auto, explicit,
@@ -121,13 +117,11 @@ fn different_cwd_produces_different_render() {
         &ctx_main,
         git_dir_main.as_deref(),
         &cfg,
-        render::BustDir::Fresh,
     );
     let out_sub = render::render_prompt_with_config(
         &ctx_sub,
         git_dir_sub.as_deref(),
         &cfg,
-        render::BustDir::Fresh,
     );
     assert_ne!(
         out_main, out_sub,
@@ -298,7 +292,7 @@ fn render_bare_repo_does_not_crash() {
     let ctx = render_ctx(&bare_path);
     let git_dir = starship_daemon::find_git_dir(&bare_path);
     let out =
-        render::render_prompt_with_config(&ctx, git_dir.as_deref(), &cfg, render::BustDir::Fresh);
+        render::render_prompt_with_config(&ctx, git_dir.as_deref(), &cfg);
     assert!(!out.is_empty(), "bare repo render should produce output");
 }
 

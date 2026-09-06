@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+#[cfg(not(feature = "fork"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lru::LruCache;
@@ -41,7 +42,11 @@ struct RepoCache {
 }
 
 static REPO_CACHE: Mutex<Option<RepoCache>> = Mutex::new(None);
+#[cfg(not(feature = "fork"))]
 static BUST_COUNTER: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "fork")]
+static LAST_WATCHER_VERSION: Mutex<Option<std::collections::HashMap<PathBuf, u64>>> =
+    Mutex::new(None);
 
 fn lock_repo_cache() -> std::sync::MutexGuard<'static, Option<RepoCache>> {
     REPO_CACHE
@@ -49,6 +54,52 @@ fn lock_repo_cache() -> std::sync::MutexGuard<'static, Option<RepoCache>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+#[cfg(feature = "fork")]
+pub(crate) fn bust_repo_status_if_needed(git_dir: Option<&Path>, watcher_version: u64) {
+    if let Some(gd) = git_dir {
+        let mut guard = LAST_WATCHER_VERSION.lock().unwrap();
+        let map = guard.get_or_insert_with(std::collections::HashMap::new);
+        let changed = match map.get(gd) {
+            Some(&prev) => prev != watcher_version,
+            None => true,
+        };
+        if changed {
+            map.insert(gd.to_path_buf(), watcher_version);
+            drop(guard);
+            starship::print::bust_repo_status();
+        }
+    }
+}
+
+#[cfg(feature = "fork")]
+fn get_or_create_ctx(
+    git_dir: Option<&Path>,
+    logical_dir: &Path,
+) -> starship::context::Context<'static> {
+    if let Some(gd) = git_dir {
+        let index_mtime = get_mtime_ns(&gd.join("index"));
+        let mut cache = lock_repo_cache();
+        if let Some(ref mut cached) = *cache
+            && cached.git_dir == gd
+            && cached.index_mtime == index_mtime
+            && let Some(sctx) = cached.ctx.take()
+        {
+            return sctx;
+        }
+    }
+    let properties = starship::context::Properties::default();
+    let env = starship::context::Env::default();
+    starship::context::Context::new_with_shell_and_path(
+        properties,
+        starship::context::Shell::Pwsh,
+        starship::context::Target::Main,
+        logical_dir.to_path_buf(),
+        logical_dir.to_path_buf(),
+        env,
+    )
+}
+
+#[cfg(not(feature = "fork"))]
 fn get_or_create_ctx(
     git_dir: Option<&Path>,
     current_dir: &Path,
@@ -81,12 +132,14 @@ pub fn clear_repo_cache() {
     *lock_repo_cache() = None;
 }
 
+#[cfg(not(feature = "fork"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BustDir {
     Reuse { version: u64, config_mtime: u64 },
     Fresh,
 }
 
+#[cfg(not(feature = "fork"))]
 fn bust_for_version(version: u64, config_mtime: u64) -> BustDir {
     if version == 0 {
         BustDir::Fresh
@@ -98,10 +151,12 @@ fn bust_for_version(version: u64, config_mtime: u64) -> BustDir {
     }
 }
 
+#[cfg(not(feature = "fork"))]
 fn fresh_bust_version() -> u64 {
     BUST_COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
+#[cfg(not(feature = "fork"))]
 fn make_bust_dir(git_dir: &Path, kind: BustDir) -> PathBuf {
     let bust = match kind {
         BustDir::Reuse {
@@ -120,6 +175,29 @@ fn make_bust_dir(git_dir: &Path, kind: BustDir) -> PathBuf {
     bust
 }
 
+#[cfg(feature = "fork")]
+pub fn render_prompt_with_config(
+    ctx: &RenderContext,
+    git_dir: Option<&Path>,
+    config: &toml::Table,
+) -> String {
+    let resolved_git_dir = git_dir
+        .map(Path::to_path_buf)
+        .or_else(|| crate::find_git_dir(&ctx.cwd));
+
+    if resolved_git_dir.is_some() {
+        starship::print::bust_repo_status();
+    }
+
+    let sctx = prepare_ctx(resolved_git_dir.as_deref(), ctx, config);
+    let result = starship::print::get_prompt(&sctx);
+    if let Some(ref gd) = resolved_git_dir {
+        save_repo_cache(gd, sctx);
+    }
+    trim_prompt(&result)
+}
+
+#[cfg(not(feature = "fork"))]
 pub fn render_prompt_with_config(
     ctx: &RenderContext,
     git_dir: Option<&Path>,
@@ -143,10 +221,10 @@ pub fn render_prompt_with_config(
         save_repo_cache(gd, sctx);
     }
 
-    if let Some(dir) = bust_dir {
-        if let Some(bust_root) = dir.parent().and_then(Path::parent) {
-            let _ = std::fs::remove_dir_all(bust_root);
-        }
+    if let Some(dir) = bust_dir
+        && let Some(bust_root) = dir.parent().and_then(Path::parent)
+    {
+        let _ = std::fs::remove_dir_all(bust_root);
     }
     trim_prompt(&result)
 }
@@ -168,6 +246,22 @@ pub fn render_cached(
     render_miss(ctx, git_dir, config, full_key, lru, tb)
 }
 
+#[cfg(feature = "fork")]
+pub(crate) fn prepare_ctx(
+    git_dir: Option<&Path>,
+    ctx: &RenderContext,
+    config: &toml::Table,
+) -> starship::context::Context<'static> {
+    let mut sctx = get_or_create_ctx(git_dir, &ctx.cwd);
+    sctx.current_dir = ctx.cwd.clone();
+    sctx.logical_dir = ctx.cwd.clone();
+    sctx.width = ctx.terminal_width;
+    sctx.properties.status_code = Some(ctx.status_code.to_string());
+    sctx.properties.keymap = ctx.keymap.clone();
+    sctx.set_config(config.clone())
+}
+
+#[cfg(not(feature = "fork"))]
 pub(crate) fn prepare_ctx(
     git_dir: Option<&Path>,
     current_dir: &Path,
@@ -216,6 +310,7 @@ pub(crate) fn expand_all_core(
 }
 
 #[cfg(test)]
+#[cfg(not(feature = "fork"))]
 mod bust_dir_tests {
     use super::{BustDir, bust_for_version, make_bust_dir};
 
@@ -313,9 +408,11 @@ mod fidelity_tests {
     use toml::toml;
 
     use super::{
-        BustDir, RenderContext, clear_repo_cache, render_cached, render_prompt_with_config,
+        RenderContext, clear_repo_cache, render_cached, render_prompt_with_config,
         trim_prompt,
     };
+    #[cfg(not(feature = "fork"))]
+    use super::BustDir;
     use crate::cache::compute_cache_key;
 
     const WIDTH: usize = 120;
@@ -356,12 +453,19 @@ mod fidelity_tests {
 
     fn daemon_fresh(cwd: &Path, status_code: i32) -> String {
         clear_repo_cache();
-        render_prompt_with_config(
-            &rctx(cwd, status_code),
-            None,
-            &default_cfg(),
-            BustDir::Fresh,
-        )
+        #[cfg(feature = "fork")]
+        {
+            render_prompt_with_config(&rctx(cwd, status_code), None, &default_cfg())
+        }
+        #[cfg(not(feature = "fork"))]
+        {
+            render_prompt_with_config(
+                &rctx(cwd, status_code),
+                None,
+                &default_cfg(),
+                BustDir::Fresh,
+            )
+        }
     }
 
     fn assert_matches_reference(cwd: &Path, status_code: i32) {

@@ -89,6 +89,22 @@ Disable caching: `$env:STARSHIP_DAEMON_CACHE = 0`
 
 In a stock build, starship exposes no segment API, so the whole rendered prompt is cached instead. If the daemon is built with the fork, segment-level caching is used: every module is cached **except** `time`, `character`, `status`, and the `all` placeholder (those re-render live on every prompt). If any other module becomes invalid/outdated, that specific module can be recomputed without recomputing the entire prompt.
 
+## Limitations
+
+### Stock builds
+
+When using the stock binary (built with `--features stock`), modules that need to find project files will not work because the internal working directory passed to starship is a phantom path used for cache invalidation.
+
+Affected modules include:
+- **Language modules** (`nodejs`, `python`, `rust`, `dotnet`, `golang`, etc.)
+- **`package`** - reads `package.json`, `Cargo.toml`, `pyproject.toml`, etc.
+- **`custom`** - commands execute in the phantom directory
+- **`maven`**, **`gradle`**, **`haskell`**, **`kubernetes`**, and others that scan for project files
+
+Git modules (`git_status`, `git_branch`, `git_commit`) work correctly because they use explicit repository paths.
+
+Use the fork binary (`starship-daemon-fork.exe`) for full module support.
+
 ## Diagnostics
 
 `Get-StarshipDaemonTimings` sends a one-off profiling request to the running daemon and returns render-path timings plus a per-module breakdown for the current directory as a string:

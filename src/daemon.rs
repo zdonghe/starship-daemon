@@ -5,8 +5,10 @@ use lru::LruCache;
 use crate::ParsedRequest;
 use crate::cache::{self, CacheKey};
 use crate::render::{
-    BustDir, CachedValue, RenderContext, clear_repo_cache, render_cached, render_prompt_with_config,
+    CachedValue, RenderContext, clear_repo_cache, render_cached, render_prompt_with_config,
 };
+#[cfg(not(feature = "fork"))]
+use crate::render::BustDir;
 use crate::watch::WatcherState;
 
 #[derive(Debug)]
@@ -147,6 +149,9 @@ impl DaemonState {
         config_mtime: u64,
     ) -> String {
         if disable_cache {
+            #[cfg(feature = "fork")]
+            return render_prompt_with_config(ctx, git_dir, &self.cached_config);
+            #[cfg(not(feature = "fork"))]
             return render_prompt_with_config(ctx, git_dir, &self.cached_config, BustDir::Fresh);
         }
         let key = self.cache_key_with_watcher(ctx, git_dir, config_mtime);

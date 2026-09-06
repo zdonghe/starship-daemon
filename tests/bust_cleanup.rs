@@ -1,3 +1,5 @@
+#![cfg(not(feature = "fork"))]
+
 mod common;
 
 use std::sync::Mutex;

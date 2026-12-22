@@ -277,6 +277,60 @@ function Restart-StarshipDaemon {
     Start-StarshipDaemon
 }
 
+function Clear-StarshipDaemonCache {
+    Disconnect-StarshipDaemon
+    $pipeName = $script:DaemonPipeName
+    $pipe = $null
+    try {
+        $pipe = [System.IO.Pipes.NamedPipeClientStream]::new(
+            ".",
+            $pipeName,
+            [System.IO.Pipes.PipeDirection]::InOut,
+            [System.IO.Pipes.PipeOptions]::Asynchronous
+        )
+        try {
+            $pipe.Connect(2000)
+            $pipe.ReadMode = [System.IO.Pipes.PipeTransmissionMode]::Message
+        } catch {
+            $reason = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+            $pipe.Dispose()
+            $pipe = $null
+            throw "starship-daemon is not reachable on pipe '$pipeName': $reason"
+        }
+
+        $request = [StarshipFrame]::Build(".", 0, "", 120, $null, [byte]0, [byte]3)
+        if ($null -eq $request) {
+            throw "failed to encode cache-clear request"
+        }
+        $pipe.Write($request, 0, $request.Length)
+
+        $respBuf = [byte[]]::new(65536)
+        $cts = [System.Threading.CancellationTokenSource]::new()
+        try {
+            $task = $pipe.ReadAsync($respBuf, 0, $respBuf.Length, $cts.Token)
+            try {
+                if (-not $task.Wait(5000)) {
+                    $cts.Cancel()
+                    throw "starship-daemon cache-clear read timed out"
+                }
+            } catch [System.AggregateException] {
+                throw "starship-daemon cache-clear read failed: $($_.Exception.InnerException.Message)"
+            }
+            $result = [StarshipFrame]::Parse($respBuf, $task.Result)
+        } finally {
+            $cts.Dispose()
+        }
+        if ($result -ne "OK") {
+            throw "unexpected cache-clear response from daemon: '$result'"
+        }
+        $script:DaemonDown = $false
+    } finally {
+        if ($null -ne $pipe) {
+            $pipe.Dispose()
+        }
+    }
+}
+
 $MyInvocation.MyCommand.ScriptBlock.Module.OnRemove = { Disconnect-StarshipDaemon }
 
 $env:VIRTUAL_ENV_DISABLE_PROMPT = 1
@@ -346,4 +400,4 @@ function global:prompt {
     }
 }
 
-Export-ModuleMember -Function global:prompt, Start-StarshipDaemon, Stop-StarshipDaemon, Restart-StarshipDaemon, Get-StarshipDaemonTimings
+Export-ModuleMember -Function global:prompt, Start-StarshipDaemon, Stop-StarshipDaemon, Restart-StarshipDaemon, Clear-StarshipDaemonCache, Get-StarshipDaemonTimings

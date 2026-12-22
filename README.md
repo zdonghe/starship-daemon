@@ -87,6 +87,14 @@ The watcher tracks the working tree (plus an external git dir for worktrees) for
 
 Disable caching: `$env:STARSHIP_DAEMON_CACHE = 0`
 
+Clear every daemon-side cache without restarting it:
+
+```powershell
+Clear-StarshipDaemonCache
+```
+
+This drops the render cache, the repo/render context, and all watcher state, and reloads config. Use it when a prompt stays stale after a filesystem change. `Restart-StarshipDaemon` also works, but restarts the process, losing diagnostic evidence and the warm render cache.
+
 In a stock build, starship exposes no segment API, so the whole rendered prompt is cached instead. If the daemon is built with the fork, segment-level caching is used: every module is cached **except** `time`, `character`, `status`, and the `all` placeholder (those re-render live on every prompt). If any other module becomes invalid/outdated, that specific module can be recomputed without recomputing the entire prompt.
 
 ## Limitations

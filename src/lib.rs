@@ -129,9 +129,10 @@ pub fn find_git_dir(cwd: &Path) -> Option<PathBuf> {
 // Binary wire protocol.
 //
 // REQUEST  [u8 request type][u32 LE total_len][body]  max frame 65536 = MAX_FRAME_LEN
-//          type 1 = prompt (REQ_PROMPT), type 2 = timings report (REQ_TIMINGS);
-//          both share the same body layout, only the response differs:
-//          type 1 answers with the prompt, type 2 with a timings report.
+//          type 1 = prompt (REQ_PROMPT), type 2 = timings report (REQ_TIMINGS),
+//          type 3 = clear caches (REQ_CLEAR); all share the same body layout,
+//          only the response differs: type 1 answers with the prompt, type 2
+//          with a timings report, type 3 with "OK".
 // body     [u32 cwd_len][cwd lossy cap 32768]
 //          [i32 status][u16 keymap_len][keymap lossy cap 256, empty -> None]
 //          [u32 width][u16 config_len][config lossy cap 4096, empty -> None]
@@ -148,6 +149,7 @@ pub fn find_git_dir(cwd: &Path) -> Option<PathBuf> {
 // clients if the values were ever bumped.
 pub const REQ_PROMPT: u8 = 1;
 pub const REQ_TIMINGS: u8 = 2;
+pub const REQ_CLEAR: u8 = 3;
 pub const HEADER_LEN: usize = 5;
 pub const MAX_FRAME_LEN: usize = 65536;
 pub const MAX_TOTAL_LEN: usize = MAX_FRAME_LEN - HEADER_LEN;
@@ -159,10 +161,11 @@ pub const MAX_CONFIG_LEN: usize = 4096;
 pub enum RequestKind {
     Prompt,
     Timings,
+    Clear,
 }
 
 pub fn valid_request_type(b: u8) -> bool {
-    b == REQ_PROMPT || b == REQ_TIMINGS
+    b == REQ_PROMPT || b == REQ_TIMINGS || b == REQ_CLEAR
 }
 
 pub struct ClientProps {
@@ -187,6 +190,8 @@ pub fn parse_request(data: &[u8]) -> Option<ParsedRequest> {
         RequestKind::Prompt
     } else if data[0] == REQ_TIMINGS {
         RequestKind::Timings
+    } else if data[0] == REQ_CLEAR {
+        RequestKind::Clear
     } else {
         return None;
     };
@@ -444,6 +449,16 @@ mod tests {
     }
 
     #[test]
+    fn parse_request_clear_type() {
+        let mut data = encode_request_v1("/repo", 0, None, 120, None, false);
+        data[0] = REQ_CLEAR;
+        let req = parse_request(&data).unwrap();
+        assert_eq!(req.kind, RequestKind::Clear);
+        assert_eq!(req.cwd, PathBuf::from("/repo"));
+        assert!(valid_request_type(REQ_CLEAR));
+    }
+
+    #[test]
     fn parse_request_total_len_over_cap() {
         let mut data = vec![REQ_PROMPT];
         data.extend_from_slice(&(MAX_TOTAL_LEN as u32 + 1).to_le_bytes());
@@ -660,6 +675,7 @@ mod tests {
         for (kind, expected) in [
             (REQ_PROMPT, RequestKind::Prompt),
             (REQ_TIMINGS, RequestKind::Timings),
+            (REQ_CLEAR, RequestKind::Clear),
         ] {
             let built = encode_request(kind, "/repo/日本語", -3, "vi", 120, Some("cfg"), true);
             assert_eq!(built[0], kind);

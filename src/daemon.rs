@@ -67,11 +67,24 @@ impl DaemonState {
         self.last_cfg_mtime = cache::get_mtime_ns(&self.config_path);
     }
 
+    /// Drop every in-process cache. Used by the explicit clear request.
+    pub fn clear_caches(&mut self) {
+        self.reload_config();
+        self.watcher = WatcherState::new();
+        #[cfg(feature = "fork")]
+        crate::render::clear_watcher_versions();
+    }
+
     pub fn handle(&mut self, frame: &[u8]) -> Result<String, DaemonError> {
         let req = match crate::parse_request(frame) {
             Some(r) => r,
             None => return Err(DaemonError::BadFrame),
         };
+
+        if req.kind == crate::RequestKind::Clear {
+            self.clear_caches();
+            return Ok("OK".to_string());
+        }
 
         if req.kind == crate::RequestKind::Timings {
             return Ok(crate::timings::build_report(self, &req));
@@ -440,6 +453,28 @@ mod tests {
         assert_eq!(d.lru.len(), 1, "disable path must not touch the LRU");
         assert_eq!(d.handle(&req).unwrap(), ">");
         assert_eq!(d.lru.len(), 1, "original entry must still be served");
+    }
+
+    #[test]
+    fn clear_request_resets_render_cache() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = char_config(&dir, ">");
+        let mut d = DaemonState::new(cfg).unwrap();
+        let req = frame(&work_dir(&dir).to_string_lossy(), 0, "", 120, None, false);
+        assert_eq!(d.handle(&req).unwrap(), ">");
+        assert_eq!(d.lru.len(), 1);
+
+        let mut clear = frame(".", 0, "", 120, None, false);
+        clear[0] = crate::REQ_CLEAR;
+        assert_eq!(d.handle(&clear).unwrap(), "OK");
+        assert!(d.lru.is_empty(), "clear request must empty the render cache");
+        assert_eq!(
+            d.watcher.num_entries(),
+            0,
+            "clear request must drop watcher state"
+        );
+
+        assert_eq!(d.handle(&req).unwrap(), ">");
     }
 
     #[test]

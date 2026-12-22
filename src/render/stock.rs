@@ -2,7 +2,10 @@ use std::path::Path;
 
 use lru::LruCache;
 
-use super::{CachedValue, RenderContext, bust_for_version, render_prompt_with_config};
+use super::{
+    CachedValue, RenderContext, RepoIdentity, bust_for_version,
+    render_prompt_with_config_identity,
+};
 use crate::cache::CacheKey;
 
 pub(super) fn render_miss(
@@ -13,9 +16,10 @@ pub(super) fn render_miss(
     lru: &mut LruCache<CacheKey, CachedValue>,
     tb: u64,
 ) -> String {
-    let rendered = render_prompt_with_config(
+    let rendered = render_prompt_with_config_identity(
         ctx,
         git_dir,
+        RepoIdentity::from_key(full_key),
         config,
         bust_for_version(full_key.watcher_version, full_key.config_mtime),
     );
@@ -64,7 +68,7 @@ mod tests {
     #[test]
     fn hit_serves_cached_rendered_without_rerender() {
         let cwd = tempfile::TempDir::new().unwrap();
-        let key = compute_cache_key(cwd.path(), "", 120, 0, 0);
+        let key = compute_cache_key(cwd.path(), "", 120, 0, 0, None, None);
         let mut lru = LruCache::new(NonZeroUsize::new(256).unwrap());
         lru.put(
             key.clone(),
@@ -84,7 +88,7 @@ mod tests {
     #[test]
     fn status_change_misses_and_refreshes() {
         let cwd = tempfile::TempDir::new().unwrap();
-        let key = compute_cache_key(cwd.path(), "", 120, 0, 0);
+        let key = compute_cache_key(cwd.path(), "", 120, 0, 0, None, None);
         let mut lru = LruCache::new(NonZeroUsize::new(256).unwrap());
         lru.put(
             key.clone(),
@@ -107,7 +111,7 @@ mod tests {
     #[test]
     fn minute_rollover_misses_and_refreshes_bucket() {
         let cwd = tempfile::TempDir::new().unwrap();
-        let key = compute_cache_key(cwd.path(), "", 120, 0, 0);
+        let key = compute_cache_key(cwd.path(), "", 120, 0, 0, None, None);
         let mut lru = LruCache::new(NonZeroUsize::new(256).unwrap());
         lru.put(
             key.clone(),

@@ -7,7 +7,9 @@ use starship::formatter::StringFormatter;
 use starship::formatter::VariableHolder;
 use starship::print::{ModuleCache, get_prompt_with_cache};
 
-use super::{CachedValue, RenderContext, prepare_ctx, save_repo_cache, trim_prompt};
+use super::{
+    CachedValue, RenderContext, RepoIdentity, prepare_ctx, save_repo_cache, trim_prompt,
+};
 use crate::cache::CacheKey;
 
 pub(super) fn render_miss(
@@ -28,7 +30,8 @@ pub(super) fn render_miss(
         }
     };
 
-    let (sctx, fmt) = prepare_and_resolve(resolved_gd.as_deref(), ctx, config);
+    let identity = RepoIdentity::from_key(full_key);
+    let (sctx, fmt) = prepare_and_resolve(resolved_gd.as_deref(), identity, ctx, config);
     let segments = match segments {
         Some(seg) => seg,
         None => {
@@ -49,7 +52,7 @@ pub(super) fn render_miss(
     );
 
     if let Some(ref gd) = resolved_gd {
-        save_repo_cache(gd, sctx);
+        save_repo_cache(gd, Some(identity), sctx);
     }
 
     rendered
@@ -99,10 +102,11 @@ fn populate_cache(context: &starship::context::Context, format_str: &str, cache:
 
 fn prepare_and_resolve(
     resolved_gd: Option<&Path>,
+    identity: RepoIdentity,
     ctx: &RenderContext,
     config: &toml::Table,
 ) -> (starship::context::Context<'static>, String) {
-    let sctx = prepare_ctx(resolved_gd, ctx, config);
+    let sctx = prepare_ctx(resolved_gd, Some(identity), ctx, config);
     let fmt = expand_all(&sctx);
     (sctx, fmt)
 }
@@ -233,7 +237,7 @@ mod tests {
             [character]
             format = ">"
         };
-        let key = compute_cache_key(cwd.path(), "vi", 120, 0, 0);
+        let key = compute_cache_key(cwd.path(), "vi", 120, 0, 0, None, None);
 
         let mut lru = LruCache::new(NonZeroUsize::new(256).unwrap());
         let expected = render_prompt_with_config(&ctx, None, &cfg);
@@ -272,7 +276,7 @@ mod tests {
             format = "[$time](bold yellow)"
             time_format = "%H:%M"
         };
-        let key = compute_cache_key(cwd.path(), "vi", 120, 0, 0);
+        let key = compute_cache_key(cwd.path(), "vi", 120, 0, 0, None, None);
 
         let mut lru = LruCache::new(NonZeroUsize::new(256).unwrap());
         let _full = render_cached(&ctx, None, &cfg, &key, &mut lru);
@@ -310,7 +314,7 @@ mod tests {
             format = "[$time](bold yellow)"
             time_format = "%H:%M"
         };
-        let key = compute_cache_key(cwd.path(), "vi", 120, 0, 0);
+        let key = compute_cache_key(cwd.path(), "vi", 120, 0, 0, None, None);
 
         let mut lru = LruCache::new(NonZeroUsize::new(256).unwrap());
         let result = render_cached(&ctx, None, &cfg, &key, &mut lru);
@@ -374,7 +378,7 @@ mod tests {
             disabled = false
         };
 
-        let key = compute_cache_key(cwd.path(), "", 120, 0, 0);
+        let key = compute_cache_key(cwd.path(), "", 120, 0, 0, None, None);
         let mut lru = LruCache::new(NonZeroUsize::new(256).unwrap());
 
         let ctx0 = RenderContext {
@@ -440,7 +444,7 @@ mod tests {
             "status 1->0 must re-trigger a status-aware render (status check must fail), got: {r3}"
         );
 
-        let key2 = compute_cache_key(cwd.path(), "emacs", 120, 0, 0);
+        let key2 = compute_cache_key(cwd.path(), "emacs", 120, 0, 0, None, None);
         let r4 = render_cached(&ctx0, Some(gd.path()), &cfg, &key2, &mut lru);
         assert!(r4.contains("C-OK"), "fresh-key render must work, got: {r4}");
     }
@@ -458,7 +462,7 @@ mod tests {
             keymap: "vi".to_string(),
         };
         let cfg = default_cfg();
-        let key = compute_cache_key(dir.path(), "vi", 120, 0, 0);
+        let key = compute_cache_key(dir.path(), "vi", 120, 0, 0, None, None);
 
         let mut lru = LruCache::new(NonZeroUsize::new(256).unwrap());
         let _miss = render_cached(&ctx, None, &cfg, &key, &mut lru);
@@ -486,7 +490,8 @@ mod tests {
         };
         let cfg = toml! { add_newline = false };
 
-        let (sctx_cached, fmt) = prepare_and_resolve(None, &ctx, &cfg);
+        let (sctx_cached, fmt) =
+            prepare_and_resolve(None, RepoIdentity::default(), &ctx, &cfg);
         let mut segments = ModuleCache::new();
         populate_cache(&sctx_cached, &fmt, &mut segments);
         assert!(
@@ -494,7 +499,8 @@ mod tests {
             "default $all config must produce cached segments"
         );
 
-        let (sctx_live, fmt_live) = prepare_and_resolve(None, &ctx, &cfg);
+        let (sctx_live, fmt_live) =
+            prepare_and_resolve(None, RepoIdentity::default(), &ctx, &cfg);
         let out_cached = trim_prompt(&get_prompt_with_cache(&sctx_cached, &segments, &fmt));
         let out_live = trim_prompt(&get_prompt_with_cache(
             &sctx_live,

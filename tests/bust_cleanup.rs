@@ -235,7 +235,7 @@ fn render_cached_cleans_bust_dirs() {
         status_code: 0,
         keymap: "vi".to_string(),
     };
-    let key = cache::compute_cache_key(repo, "vi", 120, 0, 5);
+    let key = cache::compute_cache_key(repo, "vi", 120, 0, 5, None, None);
 
     let out = render::render_cached(&ctx, git_dir.as_deref(), &cfg, &key, &mut lru);
     assert!(!out.is_empty(), "render must produce output");
@@ -313,7 +313,7 @@ fn version_bump_invalidates_cache_renders_fresh_status() {
         keymap: "vi".to_string(),
     };
 
-    let key_v1 = cache::compute_cache_key(repo, "vi", 120, 0, 1);
+    let key_v1 = cache::compute_cache_key(repo, "vi", 120, 0, 1, None, None);
     let out_clean = render::render_cached(
         &ctx,
         git_dir.as_deref(),
@@ -337,7 +337,7 @@ fn version_bump_invalidates_cache_renders_fresh_status() {
         "same watcher version should reuse cache"
     );
 
-    let key_v2 = cache::compute_cache_key(repo, "vi", 120, 0, 2);
+    let key_v2 = cache::compute_cache_key(repo, "vi", 120, 0, 2, None, None);
     let out_bumped = render::render_cached(
         &ctx,
         git_dir.as_deref(),

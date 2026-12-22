@@ -5,7 +5,7 @@ use lru::LruCache;
 use crate::ParsedRequest;
 use crate::cache::{self, CacheKey};
 use crate::render::{
-    CachedValue, RenderContext, clear_repo_cache, render_cached, render_prompt_with_config,
+    CachedValue, RenderContext, clear_repo_cache, render_cached, render_prompt_fresh,
 };
 #[cfg(not(feature = "fork"))]
 use crate::render::BustDir;
@@ -49,10 +49,11 @@ impl DaemonState {
             status_code: 0,
             keymap: "vi".to_string(),
         };
-        let warm_key = cache::compute_cache_key(Path::new("."), "vi", 120, 0, 0);
+        let resolution = crate::resolve_git_dir(&warm_ctx.cwd);
+        let warm_key = self.cache_key_with_watcher(&warm_ctx, &resolution, 0);
         let _ = render_cached(
             &warm_ctx,
-            None,
+            resolution.git_dir(),
             &self.cached_config,
             &warm_key,
             &mut self.lru,
@@ -83,7 +84,7 @@ impl DaemonState {
         } else {
             cwd
         };
-        let git_dir = crate::find_git_dir(&cwd);
+        let resolution = crate::resolve_git_dir(&cwd);
         let status_code = props.status_code;
         let keymap = props.keymap.unwrap_or_else(|| "vi".to_string());
         let config_mtime = self.sync_config(props.starship_config.as_deref());
@@ -93,8 +94,7 @@ impl DaemonState {
             status_code,
             keymap,
         };
-        let output =
-            self.render_prompt(&ctx, git_dir.as_deref(), props.disable_cache, config_mtime);
+        let output = self.render_prompt(&ctx, &resolution, props.disable_cache, config_mtime);
         Ok(output)
     }
 
@@ -122,39 +122,43 @@ impl DaemonState {
     pub(crate) fn cache_key_with_watcher(
         &mut self,
         ctx: &RenderContext,
-        git_dir: Option<&Path>,
+        resolution: &crate::GitResolution,
         config_mtime: u64,
     ) -> CacheKey {
-        let watcher_version = if let Some(repo) = git_dir.and_then(Path::parent) {
-            self.watcher.ensure(repo);
-            self.watcher.flush();
-            self.watcher.version(repo)
-        } else {
-            0
-        };
+        let roots = resolution.watch_roots();
+        for root in &roots {
+            self.watcher.ensure(root);
+        }
+        self.watcher.flush();
+        let watcher_version = roots.iter().fold(0u64, |acc, root| {
+            acc.wrapping_mul(31).wrapping_add(self.watcher.version(root))
+        });
         cache::compute_cache_key(
             &ctx.cwd,
             &ctx.keymap,
             ctx.terminal_width,
             config_mtime,
             watcher_version,
+            resolution.git_dir.as_deref(),
+            resolution.stamp,
         )
     }
 
     pub(crate) fn render_prompt(
         &mut self,
         ctx: &RenderContext,
-        git_dir: Option<&Path>,
+        resolution: &crate::GitResolution,
         disable_cache: bool,
         config_mtime: u64,
     ) -> String {
+        let git_dir = resolution.git_dir();
         if disable_cache {
             #[cfg(feature = "fork")]
-            return render_prompt_with_config(ctx, git_dir, &self.cached_config);
+            return render_prompt_fresh(ctx, git_dir, &self.cached_config);
             #[cfg(not(feature = "fork"))]
-            return render_prompt_with_config(ctx, git_dir, &self.cached_config, BustDir::Fresh);
+            return render_prompt_fresh(ctx, git_dir, &self.cached_config, BustDir::Fresh);
         }
-        let key = self.cache_key_with_watcher(ctx, git_dir, config_mtime);
+        let key = self.cache_key_with_watcher(ctx, resolution, config_mtime);
         render_cached(ctx, git_dir, &self.cached_config, &key, &mut self.lru)
     }
 }
@@ -211,6 +215,17 @@ mod tests {
             format!(
                 "format = \"$character\"\nadd_newline = false\n[character]\nformat = \"{symbol}\"\n"
             ),
+        )
+        .unwrap();
+        p
+    }
+
+    #[cfg(feature = "fork")]
+    fn branch_config(dir: &tempfile::TempDir) -> PathBuf {
+        let p = dir.path().join("branch.toml");
+        std::fs::write(
+            &p,
+            "format = \"$git_branch\"\nadd_newline = false\n[git_branch]\nformat = \"$branch\"\n",
         )
         .unwrap();
         p
@@ -349,8 +364,15 @@ mod tests {
         assert_eq!(d.handle(&fc).unwrap(), ">");
         assert_eq!(d.lru.len(), 2);
 
-        let key_a =
-            cache::compute_cache_key(std::path::Path::new(&cwda), "vi", 120, d.last_cfg_mtime, 0);
+        let key_a = cache::compute_cache_key(
+            std::path::Path::new(&cwda),
+            "vi",
+            120,
+            d.last_cfg_mtime,
+            0,
+            None,
+            None,
+        );
         assert!(
             d.lru.peek(&key_a).is_some(),
             "promoted entry must survive the eviction"
@@ -390,7 +412,14 @@ mod tests {
         };
         d.warm_up();
         assert_eq!(d.lru.len(), 1);
-        let expected = cache::compute_cache_key(std::path::Path::new("."), "vi", 120, 0, 0);
+        let warm_ctx = RenderContext {
+            cwd: PathBuf::from("."),
+            terminal_width: 120,
+            status_code: 0,
+            keymap: "vi".to_string(),
+        };
+        let resolution = crate::resolve_git_dir(&warm_ctx.cwd);
+        let expected = d.cache_key_with_watcher(&warm_ctx, &resolution, 0);
         assert!(
             d.lru.contains(&expected),
             "warm_up must seed exactly the default-frame key"
@@ -673,6 +702,126 @@ mod tests {
             let v2 = d.watcher.version(&repo);
             assert_eq!(out1, out2, "steady state must return identical output");
             assert_eq!(v1, v2, "no change must not bump watcher version");
+        }
+
+        #[test]
+        fn git_init_after_cached_miss_updates_prompt() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let repo = dir.path().join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            let cfg = branch_config(&dir);
+            let mut d = DaemonState::new(cfg).unwrap();
+            let req = frame(&repo.to_string_lossy(), 0, "", 120, None, false);
+
+            assert_eq!(
+                d.handle(&req).unwrap(),
+                "",
+                "non-repo prompt must have no branch"
+            );
+
+            git_cmd(&repo, &["init"]);
+            git_cmd(&repo, &["branch", "-M", "fresh-repo"]);
+
+            assert_eq!(
+                d.handle(&req).unwrap(),
+                "fresh-repo",
+                "the next prompt must see the new repo"
+            );
+        }
+
+        #[test]
+        fn git_init_in_ancestor_updates_prompt() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let parent = dir.path().join("parent");
+            let child = parent.join("child");
+            std::fs::create_dir_all(&child).unwrap();
+            let cfg = branch_config(&dir);
+            let mut d = DaemonState::new(cfg).unwrap();
+            let req = frame(&child.to_string_lossy(), 0, "", 120, None, false);
+
+            assert_eq!(d.handle(&req).unwrap(), "");
+
+            git_cmd(&parent, &["init"]);
+            git_cmd(&parent, &["branch", "-M", "ancestor-repo"]);
+
+            assert_eq!(d.handle(&req).unwrap(), "ancestor-repo");
+        }
+
+        #[test]
+        fn nested_git_init_switches_to_nearest_repo() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let outer = dir.path().join("outer");
+            let inner = outer.join("inner");
+            std::fs::create_dir_all(&inner).unwrap();
+            git_cmd(&outer, &["init"]);
+            git_cmd(&outer, &["branch", "-M", "outer-repo"]);
+            let cfg = branch_config(&dir);
+            let mut d = DaemonState::new(cfg).unwrap();
+            let req = frame(&inner.to_string_lossy(), 0, "", 120, None, false);
+
+            assert_eq!(d.handle(&req).unwrap(), "outer-repo");
+
+            git_cmd(&inner, &["init"]);
+            git_cmd(&inner, &["branch", "-M", "inner-repo"]);
+
+            assert_eq!(d.handle(&req).unwrap(), "inner-repo");
+        }
+
+        #[test]
+        fn delete_and_reinit_same_path_updates_branch() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let repo = dir.path().join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            git_cmd(&repo, &["init"]);
+            git_cmd(&repo, &["branch", "-M", "old-repo"]);
+            let cfg = branch_config(&dir);
+            let mut d = DaemonState::new(cfg).unwrap();
+            let req = frame(&repo.to_string_lossy(), 0, "", 120, None, false);
+
+            assert_eq!(d.handle(&req).unwrap(), "old-repo");
+
+            std::fs::remove_dir_all(repo.join(".git")).unwrap();
+            git_cmd(&repo, &["init"]);
+            git_cmd(&repo, &["branch", "-M", "new-repo"]);
+
+            assert_eq!(
+                d.handle(&req).unwrap(),
+                "new-repo",
+                "reinit at the same path must invalidate the render"
+            );
+        }
+
+        #[test]
+        fn disable_cache_bypasses_repo_caches() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let repo = dir.path().join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            let cfg = branch_config(&dir);
+            let mut d = DaemonState::new(cfg).unwrap();
+            let cached = frame(&repo.to_string_lossy(), 0, "", 120, None, false);
+            let fresh = frame(&repo.to_string_lossy(), 0, "", 120, None, true);
+
+            assert_eq!(d.handle(&cached).unwrap(), "");
+            let before = d.lru.len();
+            assert!(before >= 1);
+            git_cmd(&repo, &["init"]);
+            git_cmd(&repo, &["branch", "-M", "uncached-repo"]);
+
+            assert_eq!(
+                d.handle(&fresh).unwrap(),
+                "uncached-repo",
+                "disable_cache must resolve the repo"
+            );
+            assert_eq!(
+                d.lru.len(),
+                before,
+                "disable_cache must not touch the render cache"
+            );
+            assert_eq!(
+                d.handle(&cached).unwrap(),
+                "uncached-repo",
+                "the normal path must also see the new repo"
+            );
         }
     }
 

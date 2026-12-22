@@ -81,9 +81,9 @@ Reproduce with `benches/bench-all.ps1`.
 
 ## Caching
 
-The daemon caches prompts by (cwd, keymap, terminal width, config mtime, watcher generation).
+The daemon caches prompts by (cwd, keymap, terminal width, config mtime, watcher generation, resolved git dir and marker stamp).
 
-The watcher tracks the entire directory for changes, which tells us when to invalidate the cache and re-render/re-compute something, such as `git status`.
+The watcher tracks the working tree (plus an external git dir for worktrees) for changes, which tells us when to invalidate the cache and re-render/re-compute something, such as `git status`.
 
 Disable caching: `$env:STARSHIP_DAEMON_CACHE = 0`
 
@@ -107,7 +107,7 @@ Use the fork binary (`starship-daemon-fork.exe`) for full module support.
 
 ## Diagnostics
 
-`Get-StarshipDaemonTimings` sends a one-off profiling request to the running daemon and returns render-path timings plus a per-module breakdown for the current directory as a string:
+`Get-StarshipDaemonTimings` sends a one-off profiling request to the running daemon and returns render-path timings plus a per-module breakdown for the current directory as a string. The report also shows the resolved git directory, config mtime, watcher version/entry count, and whether the render cache was a HIT, MISS, or DISABLED:
 
 ```powershell
 Get-StarshipDaemonTimings [-Cwd <dir>] [-ExitCode 0] [-Keymap emacs]

@@ -28,7 +28,7 @@ fn zero_watcher_version_stays_fresh_across_cds() {
         status_code: 0,
         keymap: "vi".to_string(),
     };
-    let key = |cwd: &std::path::Path| cache::compute_cache_key(cwd, "vi", 120, 0, 0);
+    let key = |cwd: &std::path::Path| cache::compute_cache_key(cwd, "vi", 120, 0, 0, None, None);
 
     let out1 = render::render_cached(
         &ctx(repo.to_path_buf()),

@@ -1,8 +1,6 @@
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
-use lru::LruCache;
+pub use cache::GitStamp;
 
 #[cfg(feature = "fork")]
 extern crate starship_fork as starship;
@@ -44,44 +42,88 @@ pub mod render;
 pub mod timings;
 pub mod watch;
 
-fn find_git_dir_uncached(cwd: &Path) -> Option<PathBuf> {
-    for d in cwd.ancestors() {
-        let dot_git = d.join(".git");
-        if dot_git.is_dir() {
-            return Some(dot_git);
-        }
-        if dot_git.is_file() {
-            let content = std::fs::read_to_string(&dot_git).ok()?;
-            let path = content.strip_prefix("gitdir: ")?.trim();
-            let abs = if Path::new(path).is_absolute() {
-                PathBuf::from(path)
-            } else {
-                dot_git.parent()?.join(path)
-            };
-            return Some(abs);
-        }
-    }
-    None
+#[derive(Debug, Clone, Default)]
+pub struct GitResolution {
+    pub git_dir: Option<PathBuf>,
+    pub worktree_root: Option<PathBuf>,
+    pub stamp: Option<GitStamp>,
 }
 
-pub fn find_git_dir(cwd: &Path) -> Option<PathBuf> {
-    use std::sync::LazyLock;
-    static CACHE: LazyLock<Mutex<LruCache<PathBuf, Option<PathBuf>>>> =
-        LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(64).unwrap())));
-    let mut cache = CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+impl GitResolution {
+    pub fn git_dir(&self) -> Option<&Path> {
+        self.git_dir.as_deref()
+    }
+
+    /// Recursive watcher roots for this repo: the worktree root, plus the
+    /// resolved git dir when it lives outside the worktree (worktrees,
+    /// submodules, separate git dirs).
+    pub fn watch_roots(&self) -> Vec<PathBuf> {
+        let Some(root) = self.worktree_root.as_ref() else {
+            return Vec::new();
+        };
+        let mut roots = vec![root.clone()];
+        if let Some(git_dir) = self.git_dir.as_ref()
+            && git_dir != &root.join(".git")
+        {
+            roots.push(git_dir.clone());
+        }
+        roots
+    }
+}
+
+/// Resolve the git directory for `cwd` by walking ancestors and checking for
+/// the first `.git` marker. Stateless: no cache, no watches.
+pub fn resolve_git_dir(cwd: &Path) -> GitResolution {
     let actual = if cwd.as_os_str().is_empty() {
         Path::new(".")
     } else {
         cwd
     };
-    if let Some(result) = cache.get(actual) {
-        return result.clone();
+    for d in actual.ancestors() {
+        if d.as_os_str().is_empty() {
+            continue;
+        }
+        let dot_git = d.join(".git");
+        let metadata = match std::fs::metadata(&dot_git) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let stamp = Some(GitStamp::from_metadata(&metadata));
+        if metadata.is_dir() {
+            return GitResolution {
+                git_dir: Some(dot_git),
+                worktree_root: Some(d.to_path_buf()),
+                stamp,
+            };
+        }
+        if metadata.is_file() {
+            let Some(content) = std::fs::read_to_string(&dot_git).ok() else {
+                return GitResolution::default();
+            };
+            let Some(path) = content.strip_prefix("gitdir: ") else {
+                return GitResolution::default();
+            };
+            let path = path.trim();
+            let abs = if Path::new(path).is_absolute() {
+                PathBuf::from(path)
+            } else {
+                match dot_git.parent() {
+                    Some(parent) => parent.join(path),
+                    None => return GitResolution::default(),
+                }
+            };
+            return GitResolution {
+                git_dir: Some(abs),
+                worktree_root: Some(d.to_path_buf()),
+                stamp,
+            };
+        }
     }
-    let result = find_git_dir_uncached(actual);
-    cache.put(actual.to_path_buf(), result.clone());
-    result
+    GitResolution::default()
+}
+
+pub fn find_git_dir(cwd: &Path) -> Option<PathBuf> {
+    resolve_git_dir(cwd).git_dir
 }
 
 // Binary wire protocol.

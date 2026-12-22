@@ -10,7 +10,7 @@ use crate::daemon::DaemonState;
 use crate::render::{self, RenderContext};
 #[cfg(not(feature = "fork"))]
 use crate::render::BustDir;
-use crate::{MAX_TOTAL_LEN, ParsedRequest, RequestKind, find_git_dir};
+use crate::{MAX_TOTAL_LEN, ParsedRequest, RequestKind};
 
 struct ModuleTiming {
     name: String,
@@ -205,7 +205,8 @@ pub(crate) fn build_report(state: &mut DaemonState, req: &ParsedRequest) -> Stri
     } else {
         req.cwd.clone()
     };
-    let git_dir = find_git_dir(&cwd);
+    let resolution = crate::resolve_git_dir(&cwd);
+    let git_dir = resolution.git_dir();
     let keymap = props.keymap.clone().unwrap_or_else(|| "vi".to_string());
     let config_mtime = state.sync_config(props.starship_config.as_deref());
 
@@ -216,66 +217,89 @@ pub(crate) fn build_report(state: &mut DaemonState, req: &ParsedRequest) -> Stri
         keymap,
     };
 
-    let key = state.cache_key_with_watcher(&ctx, git_dir.as_deref(), config_mtime);
-
-    let hit = timed_hit_sample(state, &key, &ctx);
+    let key = state.cache_key_with_watcher(&ctx, &resolution, config_mtime);
+    let identity = render::RepoIdentity::from_key(&key);
+    let disabled = props.disable_cache;
+    let hit = !disabled && timed_hit_sample(state, &key, &ctx);
 
     render::clear_repo_cache();
     #[cfg(feature = "fork")]
     let (_cold_out, cold) = time_it(|| {
-        render::render_prompt_with_config(
+        render::render_prompt_with_config_identity(
             &ctx,
-            git_dir.as_deref(),
+            git_dir,
+            identity,
             &state.cached_config,
         )
     });
     #[cfg(not(feature = "fork"))]
     let (_cold_out, cold) = time_it(|| {
-        render::render_prompt_with_config(
+        render::render_prompt_with_config_identity(
             &ctx,
-            git_dir.as_deref(),
+            git_dir,
+            identity,
             &state.cached_config,
             BustDir::Fresh,
         )
     });
     #[cfg(feature = "fork")]
     let (_warm_out, warm) = time_it(|| {
-        render::render_prompt_with_config(
+        render::render_prompt_with_config_identity(
             &ctx,
-            git_dir.as_deref(),
+            git_dir,
+            identity,
             &state.cached_config,
         )
     });
     #[cfg(not(feature = "fork"))]
     let (_warm_out, warm) = time_it(|| {
-        render::render_prompt_with_config(
+        render::render_prompt_with_config_identity(
             &ctx,
-            git_dir.as_deref(),
+            git_dir,
+            identity,
             &state.cached_config,
             BustDir::Fresh,
         )
     });
 
-    let _ = state.render_prompt(&ctx, git_dir.as_deref(), false, config_mtime);
+    let _ = state.render_prompt(&ctx, &resolution, disabled, config_mtime);
     let (_lru_out, lru) =
-        time_it(|| state.render_prompt(&ctx, git_dir.as_deref(), false, config_mtime));
+        time_it(|| state.render_prompt(&ctx, &resolution, disabled, config_mtime));
 
+    let cache_label = if disabled {
+        "DISABLED"
+    } else if hit {
+        "HIT"
+    } else {
+        "MISS"
+    };
     let mut report = format!(
-        "\n Render path timing (cwd = {}):\n cache: {}\n",
+        "\n Render path timing (cwd = {}):\n cache: {}\n git dir: {}\n config mtime: {}\n watcher: version={} entries={}\n",
         cwd.display(),
-        if hit { "HIT" } else { "MISS" }
+        cache_label,
+        git_dir
+            .map_or_else(|| "none".to_string(), |p| p.display().to_string()),
+        config_mtime,
+        key.watcher_version,
+        state.watcher.num_entries(),
     );
     report.push_str(&render_path_rows(cold, warm, lru));
 
     #[cfg(feature = "fork")]
-    let sctx = render::prepare_ctx(git_dir.as_deref(), &ctx, &state.cached_config);
+    let sctx = render::prepare_ctx(git_dir, Some(identity), &ctx, &state.cached_config);
     #[cfg(not(feature = "fork"))]
-    let sctx = render::prepare_ctx(git_dir.as_deref(), &cwd, &ctx, &state.cached_config);
+    let sctx = render::prepare_ctx(
+        git_dir,
+        Some(identity),
+        &cwd,
+        &ctx,
+        &state.cached_config,
+    );
     let mods = collect_module_timings(&sctx);
     report.push_str(&module_table_rows(mods));
 
-    if let Some(ref gd) = git_dir {
-        render::save_repo_cache(gd, sctx);
+    if let Some(gd) = git_dir {
+        render::save_repo_cache(gd, Some(identity), sctx);
     }
 
     truncate_utf8(&report, MAX_TOTAL_LEN)

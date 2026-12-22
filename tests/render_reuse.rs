@@ -26,20 +26,20 @@ fn render_cached_reuses_status_at_stable_watcher_version() {
         status_code: 0,
         keymap: "vi".to_string(),
     };
-    let key_a = cache::compute_cache_key(repo, "vi", 120, 0, 7);
+    let key_a = cache::compute_cache_key(repo, "vi", 120, 0, 7, None, None);
     let out1 = render::render_cached(&ctx, git_dir.as_deref(), &cfg, &key_a, &mut lru);
 
     std::fs::write(repo.join("untracked.txt"), "new").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(15));
 
-    let key_b = cache::compute_cache_key(repo, "vi", 120, 100, 7);
+    let key_b = cache::compute_cache_key(repo, "vi", 120, 100, 7, None, None);
     let out2 = render::render_cached(&ctx, git_dir.as_deref(), &cfg, &key_b, &mut lru);
     assert_eq!(
         out1, out2,
         "stable watcher version must reuse cached git status (no rescan)"
     );
 
-    let key_c = cache::compute_cache_key(repo, "vi", 120, 100, 8);
+    let key_c = cache::compute_cache_key(repo, "vi", 120, 100, 8, None, None);
     let out3 = render::render_cached(&ctx, git_dir.as_deref(), &cfg, &key_c, &mut lru);
     assert_ne!(
         out1, out3,
@@ -70,7 +70,7 @@ fn watcher_bump_after_config_change_busts_status() {
         &ctx,
         git_dir.as_deref(),
         &cfg,
-        &cache::compute_cache_key(repo, "vi", 120, 100, 7),
+        &cache::compute_cache_key(repo, "vi", 120, 100, 7, None, None),
         &mut lru,
     );
 
@@ -81,7 +81,7 @@ fn watcher_bump_after_config_change_busts_status() {
         &ctx,
         git_dir.as_deref(),
         &cfg,
-        &cache::compute_cache_key(repo, "vi", 120, 200, 8),
+        &cache::compute_cache_key(repo, "vi", 120, 200, 8, None, None),
         &mut lru,
     );
     assert_ne!(

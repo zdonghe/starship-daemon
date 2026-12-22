@@ -18,7 +18,7 @@ use self::fork::render_miss;
 #[cfg(not(feature = "fork"))]
 use self::stock::render_miss;
 
-use crate::cache::{CacheKey, get_mtime_ns};
+use crate::cache::{CacheKey, GitStamp, get_mtime_ns};
 
 pub struct RenderContext {
     pub cwd: PathBuf,
@@ -35,8 +35,25 @@ pub struct CachedValue {
     pub status_code: i32,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RepoIdentity {
+    pub stamp: Option<GitStamp>,
+    pub watcher_version: u64,
+}
+
+impl RepoIdentity {
+    pub(crate) fn from_key(key: &CacheKey) -> Self {
+        Self {
+            stamp: key.git_stamp,
+            watcher_version: key.watcher_version,
+        }
+    }
+}
+
 struct RepoCache {
     git_dir: PathBuf,
+    stamp: Option<GitStamp>,
+    watcher_version: u64,
     index_mtime: u64,
     ctx: Option<starship::context::Context<'static>>,
 }
@@ -72,21 +89,7 @@ pub(crate) fn bust_repo_status_if_needed(git_dir: Option<&Path>, watcher_version
 }
 
 #[cfg(feature = "fork")]
-fn get_or_create_ctx(
-    git_dir: Option<&Path>,
-    logical_dir: &Path,
-) -> starship::context::Context<'static> {
-    if let Some(gd) = git_dir {
-        let index_mtime = get_mtime_ns(&gd.join("index"));
-        let mut cache = lock_repo_cache();
-        if let Some(ref mut cached) = *cache
-            && cached.git_dir == gd
-            && cached.index_mtime == index_mtime
-            && let Some(sctx) = cached.ctx.take()
-        {
-            return sctx;
-        }
-    }
+fn new_ctx(logical_dir: &Path) -> starship::context::Context<'static> {
     let properties = starship::context::Properties::default();
     let env = starship::context::Env::default();
     starship::context::Context::new_with_shell_and_path(
@@ -99,10 +102,10 @@ fn get_or_create_ctx(
     )
 }
 
-#[cfg(not(feature = "fork"))]
+#[cfg(feature = "fork")]
 fn get_or_create_ctx(
     git_dir: Option<&Path>,
-    current_dir: &Path,
+    identity: RepoIdentity,
     logical_dir: &Path,
 ) -> starship::context::Context<'static> {
     if let Some(gd) = git_dir {
@@ -110,12 +113,19 @@ fn get_or_create_ctx(
         let mut cache = lock_repo_cache();
         if let Some(ref mut cached) = *cache
             && cached.git_dir == gd
+            && cached.stamp == identity.stamp
+            && cached.watcher_version == identity.watcher_version
             && cached.index_mtime == index_mtime
             && let Some(sctx) = cached.ctx.take()
         {
             return sctx;
         }
     }
+    new_ctx(logical_dir)
+}
+
+#[cfg(not(feature = "fork"))]
+fn new_ctx(current_dir: &Path, logical_dir: &Path) -> starship::context::Context<'static> {
     let properties = starship::context::Properties::default();
     let env = starship::context::Env::default();
     starship::context::Context::new_with_shell_and_path(
@@ -128,8 +138,40 @@ fn get_or_create_ctx(
     )
 }
 
+#[cfg(not(feature = "fork"))]
+fn get_or_create_ctx(
+    git_dir: Option<&Path>,
+    identity: RepoIdentity,
+    current_dir: &Path,
+    logical_dir: &Path,
+) -> starship::context::Context<'static> {
+    if let Some(gd) = git_dir {
+        let index_mtime = get_mtime_ns(&gd.join("index"));
+        let mut cache = lock_repo_cache();
+        if let Some(ref mut cached) = *cache
+            && cached.git_dir == gd
+            && cached.stamp == identity.stamp
+            && cached.watcher_version == identity.watcher_version
+            && cached.index_mtime == index_mtime
+            && let Some(sctx) = cached.ctx.take()
+        {
+            return sctx;
+        }
+    }
+    new_ctx(current_dir, logical_dir)
+}
+
 pub fn clear_repo_cache() {
     *lock_repo_cache() = None;
+}
+
+#[cfg(feature = "fork")]
+pub(crate) fn clear_watcher_versions() {
+    LAST_WATCHER_VERSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(std::collections::HashMap::new)
+        .clear();
 }
 
 #[cfg(not(feature = "fork"))]
@@ -181,6 +223,16 @@ pub fn render_prompt_with_config(
     git_dir: Option<&Path>,
     config: &toml::Table,
 ) -> String {
+    render_prompt_with_config_identity(ctx, git_dir, RepoIdentity::default(), config)
+}
+
+#[cfg(feature = "fork")]
+pub(crate) fn render_prompt_with_config_identity(
+    ctx: &RenderContext,
+    git_dir: Option<&Path>,
+    identity: RepoIdentity,
+    config: &toml::Table,
+) -> String {
     let resolved_git_dir = git_dir
         .map(Path::to_path_buf)
         .or_else(|| crate::find_git_dir(&ctx.cwd));
@@ -189,16 +241,84 @@ pub fn render_prompt_with_config(
         starship::print::bust_repo_status();
     }
 
-    let sctx = prepare_ctx(resolved_git_dir.as_deref(), ctx, config);
+    let sctx = prepare_ctx(resolved_git_dir.as_deref(), Some(identity), ctx, config);
     let result = starship::print::get_prompt(&sctx);
     if let Some(ref gd) = resolved_git_dir {
-        save_repo_cache(gd, sctx);
+        save_repo_cache(gd, Some(identity), sctx);
     }
+    trim_prompt(&result)
+}
+
+#[cfg(feature = "fork")]
+pub(crate) fn render_prompt_fresh(
+    ctx: &RenderContext,
+    git_dir: Option<&Path>,
+    config: &toml::Table,
+) -> String {
+    let resolved_git_dir = git_dir
+        .map(Path::to_path_buf)
+        .or_else(|| crate::find_git_dir(&ctx.cwd));
+
+    if resolved_git_dir.is_some() {
+        starship::print::bust_repo_status();
+    }
+
+    let sctx = prepare_ctx(resolved_git_dir.as_deref(), None, ctx, config);
+    let result = starship::print::get_prompt(&sctx);
     trim_prompt(&result)
 }
 
 #[cfg(not(feature = "fork"))]
 pub fn render_prompt_with_config(
+    ctx: &RenderContext,
+    git_dir: Option<&Path>,
+    config: &toml::Table,
+    bust: BustDir,
+) -> String {
+    render_prompt_with_config_identity(ctx, git_dir, RepoIdentity::default(), config, bust)
+}
+
+#[cfg(not(feature = "fork"))]
+pub(crate) fn render_prompt_with_config_identity(
+    ctx: &RenderContext,
+    git_dir: Option<&Path>,
+    identity: RepoIdentity,
+    config: &toml::Table,
+    bust: BustDir,
+) -> String {
+    let (current_dir, bust_dir, resolved_git_dir) = match git_dir
+        .map(Path::to_path_buf)
+        .or_else(|| crate::find_git_dir(&ctx.cwd))
+    {
+        Some(ref gd) => {
+            let b = make_bust_dir(gd, bust);
+            (b.clone(), Some(b), Some(gd.clone()))
+        }
+        None => (ctx.cwd.clone(), None, None),
+    };
+
+    let sctx = prepare_ctx(
+        resolved_git_dir.as_deref(),
+        Some(identity),
+        &current_dir,
+        ctx,
+        config,
+    );
+    let result = starship::print::get_prompt(&sctx);
+    if let Some(ref gd) = resolved_git_dir {
+        save_repo_cache(gd, Some(identity), sctx);
+    }
+
+    if let Some(dir) = bust_dir
+        && let Some(bust_root) = dir.parent().and_then(Path::parent)
+    {
+        let _ = std::fs::remove_dir_all(bust_root);
+    }
+    trim_prompt(&result)
+}
+
+#[cfg(not(feature = "fork"))]
+pub(crate) fn render_prompt_fresh(
     ctx: &RenderContext,
     git_dir: Option<&Path>,
     config: &toml::Table,
@@ -215,11 +335,14 @@ pub fn render_prompt_with_config(
         None => (ctx.cwd.clone(), None, None),
     };
 
-    let sctx = prepare_ctx(resolved_git_dir.as_deref(), &current_dir, ctx, config);
+    let sctx = prepare_ctx(
+        resolved_git_dir.as_deref(),
+        None,
+        &current_dir,
+        ctx,
+        config,
+    );
     let result = starship::print::get_prompt(&sctx);
-    if let Some(ref gd) = resolved_git_dir {
-        save_repo_cache(gd, sctx);
-    }
 
     if let Some(dir) = bust_dir
         && let Some(bust_root) = dir.parent().and_then(Path::parent)
@@ -249,10 +372,14 @@ pub fn render_cached(
 #[cfg(feature = "fork")]
 pub(crate) fn prepare_ctx(
     git_dir: Option<&Path>,
+    identity: Option<RepoIdentity>,
     ctx: &RenderContext,
     config: &toml::Table,
 ) -> starship::context::Context<'static> {
-    let mut sctx = get_or_create_ctx(git_dir, &ctx.cwd);
+    let mut sctx = match identity {
+        Some(identity) => get_or_create_ctx(git_dir, identity, &ctx.cwd),
+        None => new_ctx(&ctx.cwd),
+    };
     sctx.current_dir = ctx.cwd.clone();
     sctx.logical_dir = ctx.cwd.clone();
     sctx.width = ctx.terminal_width;
@@ -264,11 +391,15 @@ pub(crate) fn prepare_ctx(
 #[cfg(not(feature = "fork"))]
 pub(crate) fn prepare_ctx(
     git_dir: Option<&Path>,
+    identity: Option<RepoIdentity>,
     current_dir: &Path,
     ctx: &RenderContext,
     config: &toml::Table,
 ) -> starship::context::Context<'static> {
-    let mut sctx = get_or_create_ctx(git_dir, current_dir, &ctx.cwd);
+    let mut sctx = match identity {
+        Some(identity) => get_or_create_ctx(git_dir, identity, current_dir, &ctx.cwd),
+        None => new_ctx(current_dir, &ctx.cwd),
+    };
     sctx.current_dir = current_dir.to_path_buf();
     sctx.logical_dir = ctx.cwd.clone();
     sctx.width = ctx.terminal_width;
@@ -277,11 +408,20 @@ pub(crate) fn prepare_ctx(
     sctx.set_config(config.clone())
 }
 
-pub(crate) fn save_repo_cache(gd: &Path, sctx: starship::context::Context<'static>) {
+pub(crate) fn save_repo_cache(
+    gd: &Path,
+    identity: Option<RepoIdentity>,
+    sctx: starship::context::Context<'static>,
+) {
+    let Some(identity) = identity else {
+        return;
+    };
     let index_mtime = get_mtime_ns(&gd.join("index"));
     let mut rc = lock_repo_cache();
     *rc = Some(RepoCache {
         git_dir: gd.to_path_buf(),
+        stamp: identity.stamp,
+        watcher_version: identity.watcher_version,
         index_mtime,
         ctx: Some(sctx),
     });
@@ -547,7 +687,7 @@ mod fidelity_tests {
 
         let ctx = rctx(dir.path(), 0);
         let cfg = default_cfg();
-        let key = compute_cache_key(dir.path(), KEYMAP, WIDTH, 0, 0);
+        let key = compute_cache_key(dir.path(), KEYMAP, WIDTH, 0, 0, None, None);
         let mut lru = LruCache::new(NonZeroUsize::new(256).unwrap());
 
         let first = render_cached(&ctx, None, &cfg, &key, &mut lru);

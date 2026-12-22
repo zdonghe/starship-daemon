@@ -22,7 +22,7 @@ stock = ["dep:starship"]
 
 [dependencies]
 starship = { version = "1", default-features = false, optional = true }
-starship-fork = { package = "starship", git = "https://github.com/zdonghe/starship", rev = "3d0bccb7", default-features = false, optional = true }
+starship-fork = { package = "starship", git = "https://github.com/zdonghe/starship", rev = "4d3895d3b382d392f3ab267005eae725f5e1e236", default-features = false, optional = true }
 toml = "1"
 lru = "0.12"
 

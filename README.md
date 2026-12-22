@@ -21,6 +21,8 @@ Import-Module "C:\path\to\starship-daemon.psm1" -DisableNameChecking
 
 The module auto-starts the daemon and replaces the `prompt` function, and calls `Invoke-Starship-PreCommand`.
 
+Use an absolute path for `STARSHIP_DAEMON_PATH`. Bare names are resolved at launch (PATH first, then the current location), but absolute avoids surprises.
+
 > Use the `-fork.exe` binary for segment-level caching (fastest, uses the [fork](https://github.com/zdonghe/starship)). A plain `cargo build` produces this variant by default.
 
 ## Config
@@ -33,6 +35,8 @@ $env:STARSHIP_CONFIG = "C:\path\to\starship.toml"
 
 Hot reloading is supported.
 
+`STARSHIP_CONFIG` must be an absolute path. The daemon parks its working directory outside repositories, so a relative path can make startup fail because the config file is not found there.
+
 ## Troubleshooting
 
 Try the following command:
@@ -42,6 +46,8 @@ Restart-StarshipDaemon
 ```
 
 This is also the fix if the module keeps falling back to the plain prompt after a daemon crash - while the daemon is down the module fails to the plain prompt, and it stays that way until you run `Start-StarshipDaemon` or `Restart-StarshipDaemon`.
+
+After updating the module, run `Restart-StarshipDaemon` once. A running daemon keeps the working directory it was started with.
 
 ## Uninstall
 
@@ -112,6 +118,10 @@ Affected modules include:
 Git modules (`git_status`, `git_branch`, `git_commit`) work correctly because they use explicit repository paths.
 
 Use the fork binary (`starship-daemon-fork.exe`) for full module support.
+
+### Daemon binary inside a repository
+
+Windows also locks the running executable image, so a daemon binary stored inside a repository still prevents deleting that repository. Install the binary outside repositories.
 
 ## Diagnostics
 

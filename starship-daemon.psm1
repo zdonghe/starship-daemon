@@ -66,20 +66,66 @@ try {
     }
 }
 
+# A process's cwd stays open for its lifetime, so the daemon must not start in a
+# repo or that repo cannot be deleted.
+function Get-StarshipDaemonWorkingDir {
+    param([string[]]$Candidates = @($env:SystemRoot, $env:TEMP, $env:TMP))
+    foreach ($dir in $Candidates) {
+        if ([string]::IsNullOrWhiteSpace($dir)) { continue }
+        $item = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
+        if ($item -isnot [System.IO.FileSystemInfo] -or -not $item.PSIsContainer) { continue }
+        # Walk up on $item.FullName, not $dir: the raw value may be relative, and
+        # Start-Process would resolve it against this shell's cwd.
+        $p = $item.FullName
+        while ($p -and -not (Test-Path -LiteralPath ([System.IO.Path]::Combine($p, '.git')) -ErrorAction SilentlyContinue)) {
+            $p = [System.IO.Path]::GetDirectoryName($p)
+        }
+        if (-not $p) { return $item.FullName }
+    }
+}
+
+function Test-FullyQualifiedPath {
+    param([string]$Path)
+    return $Path -match '^(?:[A-Za-z]:[\\/]|\\\\|//)'
+}
+
 function Start-StarshipDaemon {
     $script:DaemonDown = $false
     if ([string]::IsNullOrEmpty($script:DaemonPath)) {
         return
     }
     $procName = [System.IO.Path]::GetFileNameWithoutExtension($script:DaemonPath)
+    $procPattern = [System.Management.Automation.WildcardPattern]::Escape($procName)
     $mutex = $null
     try {
         $mutex = [System.Threading.Mutex]::new($false, "Local\starship-daemon-launch")
         try {
             $null = $mutex.WaitOne()
         } catch {}
-        if ((Get-Process -Name $procName -ErrorAction SilentlyContinue).Count -eq 0) {
-            $null = Start-Process -FilePath $script:DaemonPath -WindowStyle Hidden
+        if ((Get-Process -Name $procPattern -ErrorAction SilentlyContinue).Count -eq 0) {
+            # Start-Process resolves a bare FilePath through PATH, and root-relative
+            # paths against the caller's drive, so make the path fully qualified
+            # before changing the child cwd.
+            $daemonPath = $script:DaemonPath
+            if (-not (Test-FullyQualifiedPath $daemonPath)) {
+                if ($daemonPath -notmatch '[\\/:]') {
+                    $name = [System.Management.Automation.WildcardPattern]::Escape($daemonPath)
+                    $cmd = Get-Command -Name $name -CommandType Application -ErrorAction SilentlyContinue |
+                        Select-Object -First 1
+                    if ($cmd) { $daemonPath = $cmd.Source }
+                }
+                if (-not (Test-FullyQualifiedPath $daemonPath)) {
+                    $file = Get-Item -LiteralPath $daemonPath -Force -ErrorAction SilentlyContinue
+                    if ($file -is [System.IO.FileInfo]) { $daemonPath = $file.FullName }
+                }
+            }
+            $splat = @{ FilePath = $daemonPath; WindowStyle = 'Hidden' }
+            $park = Get-StarshipDaemonWorkingDir
+            # A path we could not resolve keeps its old launch behavior.
+            if ($park -and (Test-FullyQualifiedPath $daemonPath)) {
+                $splat.WorkingDirectory = $park
+            }
+            $null = Start-Process @splat
         }
     } finally {
         if ($null -ne $mutex) {
@@ -267,8 +313,19 @@ function Stop-StarshipDaemon {
         return
     }
     $procName = [System.IO.Path]::GetFileNameWithoutExtension($script:DaemonPath)
-    Get-Process -Name $procName -ErrorAction SilentlyContinue |
+    $procPattern = [System.Management.Automation.WildcardPattern]::Escape($procName)
+    Get-Process -Name $procPattern -ErrorAction SilentlyContinue |
         Stop-Process -Force -ErrorAction SilentlyContinue
+    # Wait for the process to disappear so Restart-StarshipDaemon's start guard
+    # does not see a terminating process and skip the relaunch.
+    $stopped = $false
+    for ($i = 0; $i -lt 50; $i++) {
+        if (-not (Get-Process -Name $procPattern -ErrorAction Ignore)) { $stopped = $true; break }
+        Start-Sleep -Milliseconds 100
+    }
+    if (-not $stopped) {
+        Write-Warning "starship-daemon process '$procName' did not exit within 5 seconds."
+    }
     $script:DaemonDown = $false
 }
 

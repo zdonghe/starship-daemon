@@ -28,10 +28,21 @@ impl GitStamp {
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(0)
         }
+        let created = nanos(metadata.created());
+        // A directory's mtime/size change whenever a child is added or removed.
+        // For `.git` that includes normal git writes and the daemon's own stock
+        // bust dirs, which would invalidate every stock render cache hit. A
+        // directory marker's identity is its creation time; keep mtime/size as
+        // a fallback only on filesystems that do not report creation time.
+        let (modified, size) = if metadata.is_dir() && created != 0 {
+            (0, 0)
+        } else {
+            (nanos(metadata.modified()), metadata.len())
+        };
         Self {
-            created: nanos(metadata.created()),
-            modified: nanos(metadata.modified()),
-            size: metadata.len(),
+            created,
+            modified,
+            size,
         }
     }
 }
@@ -90,6 +101,23 @@ mod tests {
         let f = dir.path().join("t");
         fs::write(&f, "x").unwrap();
         assert!(get_mtime_ns(&f) > 0);
+    }
+
+    #[test]
+    fn git_stamp_ignores_directory_child_churn() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let marker = dir.path().join("marker");
+        fs::create_dir(&marker).unwrap();
+        let before = GitStamp::from_metadata(&fs::metadata(&marker).unwrap());
+        if before.created != 0 {
+            assert_eq!(before.modified, 0);
+            assert_eq!(before.size, 0);
+            let child = marker.join("child");
+            fs::create_dir(&child).unwrap();
+            fs::remove_dir(&child).unwrap();
+            let after = GitStamp::from_metadata(&fs::metadata(&marker).unwrap());
+            assert_eq!(before, after, "child churn must not change a directory stamp");
+        }
     }
 
     #[test]

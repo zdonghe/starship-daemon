@@ -3,8 +3,7 @@ use std::path::Path;
 use lru::LruCache;
 
 use super::{
-    CachedValue, RenderContext, RepoIdentity, bust_for_version,
-    render_prompt_with_config_identity,
+    CachedValue, RenderContext, RepoIdentity, bust_for_version, render_prompt_with_config_identity,
 };
 use crate::cache::CacheKey;
 

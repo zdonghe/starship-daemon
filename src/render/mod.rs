@@ -335,13 +335,7 @@ pub(crate) fn render_prompt_fresh(
         None => (ctx.cwd.clone(), None, None),
     };
 
-    let sctx = prepare_ctx(
-        resolved_git_dir.as_deref(),
-        None,
-        &current_dir,
-        ctx,
-        config,
-    );
+    let sctx = prepare_ctx(resolved_git_dir.as_deref(), None, &current_dir, ctx, config);
     let result = starship::print::get_prompt(&sctx);
 
     if let Some(dir) = bust_dir
@@ -536,7 +530,6 @@ mod bust_dir_tests {
             }
         );
     }
-
 }
 
 #[cfg(test)]
@@ -547,12 +540,11 @@ mod fidelity_tests {
     use lru::LruCache;
     use toml::toml;
 
-    use super::{
-        RenderContext, clear_repo_cache, render_cached, render_prompt_with_config,
-        trim_prompt,
-    };
     #[cfg(not(feature = "fork"))]
     use super::BustDir;
+    use super::{
+        RenderContext, clear_repo_cache, render_cached, render_prompt_with_config, trim_prompt,
+    };
     use crate::cache::compute_cache_key;
 
     const WIDTH: usize = 120;

@@ -84,8 +84,5 @@ fn watcher_bump_after_config_change_busts_status() {
         &cache::compute_cache_key(repo, "vi", 120, 200, 8, None, None),
         &mut lru,
     );
-    assert_ne!(
-        out1, out2,
-        "watcher version bump must force a fresh scan"
-    );
+    assert_ne!(out1, out2, "watcher version bump must force a fresh scan");
 }

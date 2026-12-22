@@ -74,10 +74,7 @@ fn non_git_no_bust_dirs_created() {
     );
 
     assert!(!out.is_empty(), "render must produce output");
-    assert!(
-        sentinel.exists(),
-        "non-git dirs must not be touched"
-    );
+    assert!(sentinel.exists(), "non-git dirs must not be touched");
     assert!(
         sentinel.join("file.txt").exists(),
         "files inside non-git dirs must survive"
@@ -148,12 +145,8 @@ fn fresh_bust_dir_cleaned() {
         keymap: "vi".to_string(),
     };
     let cfg = toml::toml! { add_newline = false };
-    let _out = render::render_prompt_with_config(
-        &ctx,
-        git_dir.as_deref(),
-        &cfg,
-        render::BustDir::Fresh,
-    );
+    let _out =
+        render::render_prompt_with_config(&ctx, git_dir.as_deref(), &cfg, render::BustDir::Fresh);
 
     assert!(
         !gd.join("bust").exists(),
@@ -206,7 +199,10 @@ fn nothing_outside_bust_is_deleted() {
         let path = gd.join(rel);
         assert!(path.exists(), "sentinel must survive: {rel}");
         let content = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(content, *expected_content, "sentinel content must be intact: {rel}");
+        assert_eq!(
+            content, *expected_content,
+            "sentinel content must be intact: {rel}"
+        );
     }
 
     assert!(
@@ -314,37 +310,19 @@ fn version_bump_invalidates_cache_renders_fresh_status() {
     };
 
     let key_v1 = cache::compute_cache_key(repo, "vi", 120, 0, 1, None, None);
-    let out_clean = render::render_cached(
-        &ctx,
-        git_dir.as_deref(),
-        &cfg,
-        &key_v1,
-        &mut lru,
-    );
+    let out_clean = render::render_cached(&ctx, git_dir.as_deref(), &cfg, &key_v1, &mut lru);
 
     r.write("a.txt", "modified");
     common::settle();
 
-    let out_same = render::render_cached(
-        &ctx,
-        git_dir.as_deref(),
-        &cfg,
-        &key_v1,
-        &mut lru,
-    );
+    let out_same = render::render_cached(&ctx, git_dir.as_deref(), &cfg, &key_v1, &mut lru);
     assert_eq!(
         out_clean, out_same,
         "same watcher version should reuse cache"
     );
 
     let key_v2 = cache::compute_cache_key(repo, "vi", 120, 0, 2, None, None);
-    let out_bumped = render::render_cached(
-        &ctx,
-        git_dir.as_deref(),
-        &cfg,
-        &key_v2,
-        &mut lru,
-    );
+    let out_bumped = render::render_cached(&ctx, git_dir.as_deref(), &cfg, &key_v2, &mut lru);
     assert_ne!(
         out_clean, out_bumped,
         "version bump must invalidate cache and render fresh git status"

@@ -7,9 +7,7 @@ use starship::formatter::StringFormatter;
 use starship::formatter::VariableHolder;
 use starship::print::{ModuleCache, get_prompt_with_cache};
 
-use super::{
-    CachedValue, RenderContext, RepoIdentity, prepare_ctx, save_repo_cache, trim_prompt,
-};
+use super::{CachedValue, RenderContext, RepoIdentity, prepare_ctx, save_repo_cache, trim_prompt};
 use crate::cache::CacheKey;
 
 pub(super) fn render_miss(
@@ -490,8 +488,7 @@ mod tests {
         };
         let cfg = toml! { add_newline = false };
 
-        let (sctx_cached, fmt) =
-            prepare_and_resolve(None, RepoIdentity::default(), &ctx, &cfg);
+        let (sctx_cached, fmt) = prepare_and_resolve(None, RepoIdentity::default(), &ctx, &cfg);
         let mut segments = ModuleCache::new();
         populate_cache(&sctx_cached, &fmt, &mut segments);
         assert!(
@@ -499,8 +496,7 @@ mod tests {
             "default $all config must produce cached segments"
         );
 
-        let (sctx_live, fmt_live) =
-            prepare_and_resolve(None, RepoIdentity::default(), &ctx, &cfg);
+        let (sctx_live, fmt_live) = prepare_and_resolve(None, RepoIdentity::default(), &ctx, &cfg);
         let out_cached = trim_prompt(&get_prompt_with_cache(&sctx_cached, &segments, &fmt));
         let out_live = trim_prompt(&get_prompt_with_cache(
             &sctx_live,

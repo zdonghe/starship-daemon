@@ -116,7 +116,10 @@ mod tests {
             fs::create_dir(&child).unwrap();
             fs::remove_dir(&child).unwrap();
             let after = GitStamp::from_metadata(&fs::metadata(&marker).unwrap());
-            assert_eq!(before, after, "child churn must not change a directory stamp");
+            assert_eq!(
+                before, after,
+                "child churn must not change a directory stamp"
+            );
         }
     }
 

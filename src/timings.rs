@@ -7,9 +7,9 @@ use starship::formatter::{StringFormatter, VariableHolder};
 
 use crate::cache;
 use crate::daemon::DaemonState;
-use crate::render::{self, RenderContext};
 #[cfg(not(feature = "fork"))]
 use crate::render::BustDir;
+use crate::render::{self, RenderContext};
 use crate::{MAX_TOTAL_LEN, ParsedRequest, RequestKind};
 
 struct ModuleTiming {
@@ -225,12 +225,7 @@ pub(crate) fn build_report(state: &mut DaemonState, req: &ParsedRequest) -> Stri
     render::clear_repo_cache();
     #[cfg(feature = "fork")]
     let (_cold_out, cold) = time_it(|| {
-        render::render_prompt_with_config_identity(
-            &ctx,
-            git_dir,
-            identity,
-            &state.cached_config,
-        )
+        render::render_prompt_with_config_identity(&ctx, git_dir, identity, &state.cached_config)
     });
     #[cfg(not(feature = "fork"))]
     let (_cold_out, cold) = time_it(|| {
@@ -244,12 +239,7 @@ pub(crate) fn build_report(state: &mut DaemonState, req: &ParsedRequest) -> Stri
     });
     #[cfg(feature = "fork")]
     let (_warm_out, warm) = time_it(|| {
-        render::render_prompt_with_config_identity(
-            &ctx,
-            git_dir,
-            identity,
-            &state.cached_config,
-        )
+        render::render_prompt_with_config_identity(&ctx, git_dir, identity, &state.cached_config)
     });
     #[cfg(not(feature = "fork"))]
     let (_warm_out, warm) = time_it(|| {
@@ -277,8 +267,7 @@ pub(crate) fn build_report(state: &mut DaemonState, req: &ParsedRequest) -> Stri
         "\n Render path timing (cwd = {}):\n cache: {}\n git dir: {}\n config mtime: {}\n watcher: version={} entries={}\n",
         cwd.display(),
         cache_label,
-        git_dir
-            .map_or_else(|| "none".to_string(), |p| p.display().to_string()),
+        git_dir.map_or_else(|| "none".to_string(), |p| p.display().to_string()),
         config_mtime,
         key.watcher_version,
         state.watcher.num_entries(),
@@ -288,13 +277,7 @@ pub(crate) fn build_report(state: &mut DaemonState, req: &ParsedRequest) -> Stri
     #[cfg(feature = "fork")]
     let sctx = render::prepare_ctx(git_dir, Some(identity), &ctx, &state.cached_config);
     #[cfg(not(feature = "fork"))]
-    let sctx = render::prepare_ctx(
-        git_dir,
-        Some(identity),
-        &cwd,
-        &ctx,
-        &state.cached_config,
-    );
+    let sctx = render::prepare_ctx(git_dir, Some(identity), &cwd, &ctx, &state.cached_config);
     let mods = collect_module_timings(&sctx);
     report.push_str(&module_table_rows(mods));
 

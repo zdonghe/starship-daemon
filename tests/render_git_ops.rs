@@ -25,40 +25,24 @@ fn render_output_reflects_git_status_changes() {
     let cfg = toml::Table::new();
 
     let git_dir = starship_daemon::find_git_dir(r.path());
-    let out1 = render::render_prompt_with_config(
-        &render_ctx(r.path()),
-        git_dir.as_deref(),
-        &cfg,
-    );
+    let out1 = render::render_prompt_with_config(&render_ctx(r.path()), git_dir.as_deref(), &cfg);
     assert!(!out1.is_empty(), "first render should produce output");
 
     r.write("untracked.txt", "new");
     settle();
-    let out2 = render::render_prompt_with_config(
-        &render_ctx(r.path()),
-        git_dir.as_deref(),
-        &cfg,
-    );
+    let out2 = render::render_prompt_with_config(&render_ctx(r.path()), git_dir.as_deref(), &cfg);
     assert!(!out2.is_empty());
     assert_ne!(out1, out2, "render output should change after file create");
 
     r.git(&["add", "untracked.txt"]);
     settle();
-    let out3 = render::render_prompt_with_config(
-        &render_ctx(r.path()),
-        git_dir.as_deref(),
-        &cfg,
-    );
+    let out3 = render::render_prompt_with_config(&render_ctx(r.path()), git_dir.as_deref(), &cfg);
     assert!(!out3.is_empty());
     assert_ne!(out2, out3, "render output should change after git add");
 
     r.git(&["commit", "-m", "add untracked.txt"]);
     settle();
-    let out4 = render::render_prompt_with_config(
-        &render_ctx(r.path()),
-        git_dir.as_deref(),
-        &cfg,
-    );
+    let out4 = render::render_prompt_with_config(&render_ctx(r.path()), git_dir.as_deref(), &cfg);
     assert!(!out4.is_empty());
 }
 
@@ -69,10 +53,8 @@ fn render_output_is_deterministic() {
     let ctx = render_ctx(r.path());
 
     let git_dir = starship_daemon::find_git_dir(r.path());
-    let out1 =
-        render::render_prompt_with_config(&ctx, git_dir.as_deref(), &cfg);
-    let out2 =
-        render::render_prompt_with_config(&ctx, git_dir.as_deref(), &cfg);
+    let out1 = render::render_prompt_with_config(&ctx, git_dir.as_deref(), &cfg);
+    let out2 = render::render_prompt_with_config(&ctx, git_dir.as_deref(), &cfg);
     assert_eq!(out1, out2, "same inputs should produce same render output");
 }
 
@@ -83,8 +65,7 @@ fn render_auto_finds_git_dir_when_none_passed() {
     let ctx = render_ctx(r.path());
 
     let git_dir = starship_daemon::find_git_dir(r.path());
-    let explicit =
-        render::render_prompt_with_config(&ctx, git_dir.as_deref(), &cfg);
+    let explicit = render::render_prompt_with_config(&ctx, git_dir.as_deref(), &cfg);
     let auto = render::render_prompt_with_config(&ctx, None, &cfg);
     assert!(!auto.is_empty(), "auto-find fallback should produce output");
     assert_eq!(
@@ -113,16 +94,8 @@ fn different_cwd_produces_different_render() {
 
     let git_dir_main = starship_daemon::find_git_dir(r.path());
     let git_dir_sub = starship_daemon::find_git_dir(&nested);
-    let out_main = render::render_prompt_with_config(
-        &ctx_main,
-        git_dir_main.as_deref(),
-        &cfg,
-    );
-    let out_sub = render::render_prompt_with_config(
-        &ctx_sub,
-        git_dir_sub.as_deref(),
-        &cfg,
-    );
+    let out_main = render::render_prompt_with_config(&ctx_main, git_dir_main.as_deref(), &cfg);
+    let out_sub = render::render_prompt_with_config(&ctx_sub, git_dir_sub.as_deref(), &cfg);
     assert_ne!(
         out_main, out_sub,
         "render output should differ for different git repos"
@@ -291,8 +264,7 @@ fn render_bare_repo_does_not_crash() {
     let cfg = toml::Table::new();
     let ctx = render_ctx(&bare_path);
     let git_dir = starship_daemon::find_git_dir(&bare_path);
-    let out =
-        render::render_prompt_with_config(&ctx, git_dir.as_deref(), &cfg);
+    let out = render::render_prompt_with_config(&ctx, git_dir.as_deref(), &cfg);
     assert!(!out.is_empty(), "bare repo render should produce output");
 }
 

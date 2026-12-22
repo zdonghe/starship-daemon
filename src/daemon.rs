@@ -4,11 +4,11 @@ use lru::LruCache;
 
 use crate::ParsedRequest;
 use crate::cache::{self, CacheKey};
+#[cfg(not(feature = "fork"))]
+use crate::render::BustDir;
 use crate::render::{
     CachedValue, RenderContext, clear_repo_cache, render_cached, render_prompt_fresh,
 };
-#[cfg(not(feature = "fork"))]
-use crate::render::BustDir;
 use crate::watch::WatcherState;
 
 #[derive(Debug)]
@@ -144,7 +144,8 @@ impl DaemonState {
         }
         self.watcher.flush();
         let watcher_version = roots.iter().fold(0u64, |acc, root| {
-            acc.wrapping_mul(31).wrapping_add(self.watcher.version(root))
+            acc.wrapping_mul(31)
+                .wrapping_add(self.watcher.version(root))
         });
         cache::compute_cache_key(
             &ctx.cwd,
@@ -467,7 +468,10 @@ mod tests {
         let mut clear = frame(".", 0, "", 120, None, false);
         clear[0] = crate::REQ_CLEAR;
         assert_eq!(d.handle(&clear).unwrap(), "OK");
-        assert!(d.lru.is_empty(), "clear request must empty the render cache");
+        assert!(
+            d.lru.is_empty(),
+            "clear request must empty the render cache"
+        );
         assert_eq!(
             d.watcher.num_entries(),
             0,

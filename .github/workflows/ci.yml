@@ -1,6 +1,8 @@
 name: ci
 
 on:
+  push:
+  pull_request:
   workflow_dispatch:
 
 jobs:
@@ -44,6 +46,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --no-default-features --all-targets --features fork
 
+  client:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Publish client
+        run: dotnet publish client/StarshipDaemon.Client.csproj -c Release -r win-x64 --self-contained false -p:PublishReadyToRun=true -o client/publish
+      - name: Test published client
+        run: dotnet test tests/client/StarshipDaemon.Client.Tests.csproj -c Release -p:UsePublishedClient=true -p:ClientAssemblyPath="${{ github.workspace }}\client\publish\StarshipDaemon.Client.dll" --logger "console;verbosity=normal"
+
   build:
     runs-on: windows-latest
     steps:
@@ -57,18 +71,33 @@ jobs:
 
   pester:
     runs-on: windows-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     env:
       STARSHIP_DAEMON_NO_AUTOSTART: "1"
     steps:
       - uses: actions/checkout@v4
-      - name: Run psm1 wire-format tests
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Publish client
+        run: dotnet publish client/StarshipDaemon.Client.csproj -c Release -r win-x64 --self-contained false -p:PublishReadyToRun=true -o client/publish
+      - name: Build daemon for process integration
+        run: cargo build --no-default-features --features fork
+      - name: Prepare Pester and test daemon
         shell: pwsh
         run: |
-          Set-PSRepository PSGallery -InstallationPolicy Trusted
-          Install-Module Pester -MinimumVersion 5.0 -Force -Scope CurrentUser -SkipPublisherCheck
-          Import-Module Pester -MinimumVersion 5.0
-          Invoke-Pester -Configuration @{
-            Run = @{ Path = 'tests/starship-daemon.Tests.ps1'; Exit = $true }
-            Output = @{ Verbosity = 'Detailed' }
-          }
+          $pluginPath = Join-Path $env:RUNNER_TEMP 'pester-5'
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted -ErrorAction SilentlyContinue
+          Save-Module -Name Pester -RequiredVersion 5.7.1 -Path $pluginPath -Repository PSGallery -Force
+          "PESTER_MODULE=$pluginPath\Pester\5.7.1\Pester.psd1" >> $env:GITHUB_ENV
+          "STARSHIP_DAEMON_TEST_EXE=${{ github.workspace }}\target\debug\starship-daemon.exe" >> $env:GITHUB_ENV
+      - name: Pester (PowerShell 7)
+        shell: pwsh
+        run: |
+          Import-Module $env:PESTER_MODULE
+          $config = New-PesterConfiguration
+          $config.Run.Path = 'tests/starship-daemon.Tests.ps1'
+          $config.Run.Exit = $true
+          $config.Output.Verbosity = 'Detailed'
+          Invoke-Pester -Configuration $config

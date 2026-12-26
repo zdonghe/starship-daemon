@@ -3215,6 +3215,7 @@ dependencies = [
  "starship 1.28.1",
  "tempfile",
  "toml",
+ "windows-sys",
 ]
 
 [[package]]

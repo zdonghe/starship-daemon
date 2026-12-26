@@ -1,474 +1,779 @@
 #Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
-BeforeAll {
-    $env:STARSHIP_DAEMON_NO_AUTOSTART = '1'
-    Import-Module (Join-Path $PSScriptRoot "..\starship-daemon.psm1") -Force
 
-    function New-Resp([string]$Text) {
-        $p = [Text.Encoding]::UTF8.GetBytes($Text)
-        $f = [byte[]]::new(4 + $p.Length)
-        [BitConverter]::GetBytes([uint32]$p.Length).CopyTo($f, 0)
-        [Buffer]::BlockCopy($p, 0, $f, 4, $p.Length)
-        ,$f
+Describe 'starship-daemon' {
+BeforeAll {
+    $script:RepoRoot = Split-Path $PSScriptRoot -Parent
+    $script:TempRoot = [System.IO.Path]::Combine(
+        [System.IO.Path]::GetTempPath(),
+        "starship-daemon-pester-$([guid]::NewGuid().ToString('N'))")
+    $null = [System.IO.Directory]::CreateDirectory($script:TempRoot)
+    $script:StageRoot = [System.IO.Path]::Combine(
+        [System.IO.Path]::GetTempPath(),
+        'starship-daemon-pester-stages')
+    if ([System.IO.Directory]::Exists($script:StageRoot)) {
+        Get-ChildItem -LiteralPath $script:StageRoot -Directory |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $null = [System.IO.Directory]::CreateDirectory($script:StageRoot)
+    $script:Stage = Join-Path $script:StageRoot ("run-" + [guid]::NewGuid().ToString('N'))
+    $null = [System.IO.Directory]::CreateDirectory($script:Stage)
+
+    Copy-Item -LiteralPath (Join-Path $script:RepoRoot 'starship-daemon.psm1') -Destination $script:Stage -Force
+    $clientDll = if ($env:STARSHIP_DAEMON_TEST_CLIENT_DLL) {
+        $env:STARSHIP_DAEMON_TEST_CLIENT_DLL
+    } else {
+        Join-Path $script:RepoRoot 'client\publish\StarshipDaemon.Client.dll'
+    }
+    if (-not [System.IO.File]::Exists($clientDll)) {
+        throw "Publish the client first: $clientDll is missing."
+    }
+    Copy-Item -LiteralPath $clientDll -Destination $script:Stage -Force
+    $script:ModulePath = Join-Path $script:Stage 'starship-daemon.psm1'
+    $script:TestConfigPath = Join-Path $script:TempRoot 'starship.toml'
+    [System.IO.File]::WriteAllText($script:TestConfigPath, "add_newline = false`n")
+
+    $script:SavedEnvironment = @{
+        STARSHIP_DAEMON_NO_AUTOSTART = $env:STARSHIP_DAEMON_NO_AUTOSTART
+        STARSHIP_DAEMON_PIPE = $env:STARSHIP_DAEMON_PIPE
+        STARSHIP_DAEMON_PATH = $env:STARSHIP_DAEMON_PATH
+        STARSHIP_DAEMON_CACHE = $env:STARSHIP_DAEMON_CACHE
+        STARSHIP_CONFIG = $env:STARSHIP_CONFIG
+    }
+    $script:SavedPreCommand = $null
+    if (Test-Path function:Invoke-Starship-PreCommand) {
+        $script:SavedPreCommand = (Get-Command Invoke-Starship-PreCommand).ScriptBlock
     }
 
-    function Start-FakeDaemonServer {
-        param([string]$PipeName, [string]$Response)
-        $ready = Join-Path ([System.IO.Path]::GetTempPath()) "starship-daemon-ready-$([guid]::NewGuid().ToString('N'))"
-        $job = Start-Job -ArgumentList $PipeName, $Response, $ready -ScriptBlock {
-            param($name, $text, $readyPath)
+    $script:ActiveServers = [System.Collections.Generic.List[object]]::new()
+
+    function ConvertTo-SingleQuoted {
+        param([string]$Value)
+        return "'" + $Value.Replace("'", "''") + "'"
+    }
+
+    function Start-FakePipeServer {
+        param(
+            [string]$PipeName,
+            [string[]]$Responses,
+            [int]$Connections = 1,
+            [int]$RequestsPerConnection = 1
+        )
+
+        $ready = Join-Path $script:TempRoot ("ready-" + [guid]::NewGuid().ToString('N'))
+        $powerShell = [powershell]::Create()
+        $null = $powerShell.AddScript({
+            param($pipeName, $responses, $connections, $requestsPerConnection, $readyPath)
+            $records = [System.Collections.Generic.List[string]]::new()
+            for ($connection = 0; $connection -lt $connections; $connection++) {
+                $server = [System.IO.Pipes.NamedPipeServerStream]::new(
+                    $pipeName,
+                    [System.IO.Pipes.PipeDirection]::InOut,
+                    $connections,
+                    [System.IO.Pipes.PipeTransmissionMode]::Message,
+                    [System.IO.Pipes.PipeOptions]::Asynchronous)
+                try {
+                    if ($connection -eq 0) {
+                        [System.IO.File]::WriteAllText($readyPath, 'ready')
+                    }
+                    $wait = $server.WaitForConnectionAsync()
+                    if (-not $wait.Wait(10000)) {
+                        throw "timed out waiting for a client on pipe '$pipeName'"
+                    }
+                    for ($request = 0; $request -lt $requestsPerConnection; $request++) {
+                        $buffer = [byte[]]::new(65536)
+                        $read = $server.Read($buffer, 0, $buffer.Length)
+                        $records.Add([Convert]::ToBase64String($buffer, 0, $read))
+
+                        $index = ($connection * $requestsPerConnection) + $request
+                        $payload = [Text.Encoding]::UTF8.GetBytes([string]$responses[$index])
+                        $frame = [byte[]]::new(4 + $payload.Length)
+                        [BitConverter]::GetBytes([uint32]$payload.Length).CopyTo($frame, 0)
+                        [Buffer]::BlockCopy($payload, 0, $frame, 4, $payload.Length)
+                        $server.Write($frame, 0, $frame.Length)
+                        $server.Flush()
+                    }
+                    $server.Disconnect()
+                } finally {
+                    $server.Dispose()
+                }
+            }
+            return $records.ToArray()
+        }).AddArgument($PipeName).AddArgument($Responses).AddArgument($Connections).
+            AddArgument($RequestsPerConnection).AddArgument($ready)
+
+        $async = $powerShell.BeginInvoke()
+        $server = [pscustomobject]@{
+            PowerShell = $powerShell
+            AsyncResult = $async
+            ReadyPath = $ready
+        }
+        $script:ActiveServers.Add($server)
+
+        $deadline = [DateTime]::UtcNow.AddSeconds(5)
+        while (-not [System.IO.File]::Exists($ready)) {
+            if ($async.IsCompleted) {
+                try {
+                    $null = $powerShell.EndInvoke($async)
+                } catch {
+                    throw "pipe server failed before it was ready: $($_.Exception.Message)"
+                }
+                throw 'pipe server exited before it was ready'
+            }
+            if ([DateTime]::UtcNow -gt $deadline) {
+                throw "pipe server '$PipeName' did not become ready"
+            }
+            [System.Threading.Thread]::Sleep(10)
+        }
+        return $server
+    }
+
+    function Complete-FakePipeServer {
+        param($Server)
+        try {
+            $output = $Server.PowerShell.EndInvoke($Server.AsyncResult)
+        } finally {
+            $Server.PowerShell.Dispose()
+            if ([System.IO.File]::Exists($Server.ReadyPath)) {
+                [System.IO.File]::Delete($Server.ReadyPath)
+            }
+            $null = $script:ActiveServers.Remove($Server)
+        }
+        $frames = [System.Collections.Generic.List[string]]::new()
+        foreach ($item in $output) {
+            $frames.Add([string]$item)
+        }
+        return $frames.ToArray()
+    }
+
+    function Start-ConnectionProbe {
+        param([string]$PipeName, [int]$TimeoutMilliseconds = 750)
+        $ready = Join-Path $script:TempRoot ("probe-" + [guid]::NewGuid().ToString('N'))
+        $powerShell = [powershell]::Create()
+        $null = $powerShell.AddScript({
+            param($pipeName, $timeoutMilliseconds, $readyPath)
             $server = [System.IO.Pipes.NamedPipeServerStream]::new(
-                $name,
+                $pipeName,
                 [System.IO.Pipes.PipeDirection]::InOut,
                 1,
                 [System.IO.Pipes.PipeTransmissionMode]::Message,
-                [System.IO.Pipes.PipeOptions]::Asynchronous
-            )
+                [System.IO.Pipes.PipeOptions]::Asynchronous)
             try {
                 [System.IO.File]::WriteAllText($readyPath, 'ready')
-                $server.WaitForConnection()
-                $buf = [byte[]]::new(65536)
-                $read = $server.Read($buf, 0, $buf.Length)
-                $payload = [Text.Encoding]::UTF8.GetBytes($text)
-                $frame = [byte[]]::new(4 + $payload.Length)
-                [BitConverter]::GetBytes([uint32]$payload.Length).CopyTo($frame, 0)
-                [Buffer]::BlockCopy($payload, 0, $frame, 4, $payload.Length)
-                $server.Write($frame, 0, $frame.Length)
-                $server.Flush()
-                [pscustomobject]@{ Kind = [int]$buf[0]; Read = $read }
+                $wait = $server.WaitForConnectionAsync()
+                if ($wait.Wait($timeoutMilliseconds)) {
+                    return 'connected'
+                }
+                return 'idle'
             } finally {
                 $server.Dispose()
             }
+        }).AddArgument($PipeName).AddArgument($TimeoutMilliseconds).AddArgument($ready)
+        $async = $powerShell.BeginInvoke()
+        $probe = [pscustomobject]@{ PowerShell = $powerShell; AsyncResult = $async; ReadyPath = $ready }
+        $deadline = [DateTime]::UtcNow.AddSeconds(5)
+        while (-not [System.IO.File]::Exists($ready)) {
+            if ([DateTime]::UtcNow -gt $deadline) {
+                throw 'connection probe did not become ready'
+            }
+            [System.Threading.Thread]::Sleep(10)
         }
-        for ($i = 0; $i -lt 100; $i++) {
-            if (Test-Path -LiteralPath $ready) { break }
-            Start-Sleep -Milliseconds 50
-        }
-        Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
-        return $job
-    }
-}
-
-Describe 'StarshipFrame wire format' {
-    It 'Build emits golden bytes matching Rust encode_request' {
-        $want = [byte[]](
-            0x02,
-            0x15, 0x00, 0x00, 0x00,
-            0x02, 0x00, 0x00, 0x00, 0x2F, 0x72,
-            0xFD, 0xFF, 0xFF, 0xFF,
-            0x02, 0x00, 0x76, 0x69,
-            0x78, 0x00, 0x00, 0x00,
-            0x00, 0x00,
-            0x00
-        )
-        $actual = [StarshipFrame]::Build('/r', -3, 'vi', 120, $null, [byte]0, [byte]2)
-        $actual | Should -Be $want
+        return $probe
     }
 
-    It 'Build defaults kind to REQ_PROMPT (1)' {
-        $req = [StarshipFrame]::Build('/repo', 7, 'vi', 100, $null, [byte]0)
-        $req[0] | Should -Be 1
-    }
-
-    It 'Build emits REQ_CLEAR (3) for cache invalidation' {
-        $req = [StarshipFrame]::Build('/repo', 0, '', 120, $null, [byte]0, [byte]3)
-        $req[0] | Should -Be 3
-    }
-
-    It 'Parse roundtrips a Build-sized response' {
-        $resp = New-Resp 'prompt>'
-        [StarshipFrame]::Parse($resp, $resp.Length) | Should -Be 'prompt>'
-    }
-
-    It 'Parse rejects garbage frames' {
-        [StarshipFrame]::Parse([byte[]](1, 2), 2) | Should -BeNullOrEmpty
-        [StarshipFrame]::Parse([byte[]](0, 0, 0, 0, 65), 5) | Should -BeNullOrEmpty
-        $truncated = (New-Resp 'hi')[0..3]
-        [StarshipFrame]::Parse($truncated, $truncated.Length) | Should -BeNullOrEmpty
-    }
-}
-
-Describe 'Get-StarshipRespBuf' {
-    It 'returns a 64KB byte[], not an unrolled Object[]' {
-        $buf = & (Get-Module starship-daemon) { Get-StarshipRespBuf }
-        ($buf -is [byte[]]) | Should -BeTrue
-        $buf.Length | Should -Be 65536
-    }
-}
-
-Describe 'Module exports' {
-    It 'exports Clear-StarshipDaemonCache' {
-        Get-Command -Name Clear-StarshipDaemonCache -ErrorAction Stop |
-            Should -Not -BeNullOrEmpty
-    }
-}
-
-Describe 'Clear-StarshipDaemonCache' {
-    BeforeAll {
-        $script:OriginalPipeName = & (Get-Module starship-daemon) { $script:DaemonPipeName }
-    }
-
-    AfterAll {
-        & (Get-Module starship-daemon) { param($n) $script:DaemonPipeName = $n } $script:OriginalPipeName
-    }
-
-    BeforeEach {
-        $script:PipeName = "starship-daemon-test-$([guid]::NewGuid().ToString('N'))"
-        & (Get-Module starship-daemon) { param($n) $script:DaemonPipeName = $n } $script:PipeName
-    }
-
-    It 'sends REQ_CLEAR and accepts an OK response' {
-        $job = Start-FakeDaemonServer -PipeName $script:PipeName -Response 'OK'
+    function Complete-ConnectionProbe {
+        param($Probe)
         try {
-            & (Get-Module starship-daemon) { $script:DaemonDown = $true }
-            { Clear-StarshipDaemonCache } | Should -Not -Throw
-            & (Get-Module starship-daemon) { $script:DaemonDown } | Should -BeFalse
-            $null = Wait-Job -Job $job -Timeout 5
-            $reply = Receive-Job -Job $job
-            $reply.Kind | Should -Be 3
+            $output = $Probe.PowerShell.EndInvoke($Probe.AsyncResult)
+            return [string]($output | Select-Object -First 1)
         } finally {
-            Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+            $Probe.PowerShell.Dispose()
+            if ([System.IO.File]::Exists($Probe.ReadyPath)) {
+                [System.IO.File]::Delete($Probe.ReadyPath)
+            }
         }
     }
 
-    It 'throws on an unexpected response' {
-        $job = Start-FakeDaemonServer -PipeName $script:PipeName -Response 'NO'
+    function Get-RequestInfo {
+        param([string]$Base64Frame)
+        $bytes = [Convert]::FromBase64String($Base64Frame)
+        $offset = 5
+        $cwdLength = [BitConverter]::ToInt32($bytes, $offset)
+        $offset += 4
+        $cwd = [Text.Encoding]::UTF8.GetString($bytes, $offset, $cwdLength)
+        $offset += $cwdLength
+        $exitCode = [BitConverter]::ToInt32($bytes, $offset)
+        $offset += 4
+        $keymapLength = [BitConverter]::ToUInt16($bytes, $offset)
+        $offset += 2
+        $keymap = [Text.Encoding]::UTF8.GetString($bytes, $offset, $keymapLength)
+        $offset += $keymapLength
+        $width = [BitConverter]::ToInt32($bytes, $offset)
+        $offset += 4
+        $configLength = [BitConverter]::ToUInt16($bytes, $offset)
+        $offset += 2
+        $config = [Text.Encoding]::UTF8.GetString($bytes, $offset, $configLength)
+        return [pscustomobject]@{
+            Kind = [int]$bytes[0]
+            Cwd = $cwd
+            ExitCode = $exitCode
+            Keymap = $keymap
+            Width = $width
+            Config = $config
+            DisableCache = $bytes[$bytes.Length - 1] -ne 0
+        }
+    }
+
+    function Get-HostExecutable {
+        return [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+    }
+
+    function Invoke-ChildPowerShell {
+        param([string]$ScriptText, [int]$TimeoutMilliseconds = 30000)
+        $id = [guid]::NewGuid().ToString('N')
+        $scriptPath = Join-Path $script:TempRoot "child-$id.ps1"
+        $outputPath = Join-Path $script:TempRoot "child-$id.out"
+        [System.IO.File]::WriteAllText($scriptPath, $ScriptText, [Text.UTF8Encoding]::new($false))
+
+        $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+        $startInfo.FileName = Get-HostExecutable
+        $startInfo.Arguments = "-NoProfile -NonInteractive -File `"$scriptPath`""
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+
+        $process = [System.Diagnostics.Process]::Start($startInfo)
         try {
-            { Clear-StarshipDaemonCache } | Should -Throw "*unexpected cache-clear response*"
+            if (-not $process.WaitForExit($TimeoutMilliseconds)) {
+                $process.Kill()
+                throw "child PowerShell timed out after $TimeoutMilliseconds ms"
+            }
+            $content = $null
+            if ([System.IO.File]::Exists($outputPath)) {
+                $content = [System.IO.File]::ReadAllText($outputPath)
+            }
+            return [pscustomobject]@{
+                ExitCode = $process.ExitCode
+                Output = $content
+                StdOut = ''
+                StdErr = ''
+            }
         } finally {
-            Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+            $process.Dispose()
         }
     }
 
-    It 'throws when the daemon is unreachable' {
-        { Clear-StarshipDaemonCache } | Should -Throw "*not reachable on pipe*"
+    function Get-ProcessCountByName {
+        param([string]$Name)
+        $processes = [System.Diagnostics.Process]::GetProcessesByName($Name)
+        try {
+            return $processes.Count
+        } finally {
+            foreach ($process in $processes) {
+                $process.Dispose()
+            }
+        }
+    }
+
+    function Wait-ProcessCount {
+        param([string]$Name, [int]$Expected, [int]$TimeoutMilliseconds = 5000)
+        $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMilliseconds)
+        while ($true) {
+            $count = Get-ProcessCountByName $Name
+            if ($count -eq $Expected) {
+                return $true
+            }
+            if ([DateTime]::UtcNow -gt $deadline) {
+                return $false
+            }
+            [System.Threading.Thread]::Sleep(50)
+        }
+    }
+
+    function New-DaemonCopy {
+        param([string]$Label)
+        if ([string]::IsNullOrEmpty($env:STARSHIP_DAEMON_TEST_EXE) -or
+            -not [System.IO.File]::Exists($env:STARSHIP_DAEMON_TEST_EXE)) {
+            return $null
+        }
+        $suffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
+        $processName = "sd-e2e-$Label-$suffix"
+        $path = Join-Path $script:TempRoot ($processName + '.exe')
+        Copy-Item -LiteralPath $env:STARSHIP_DAEMON_TEST_EXE -Destination $path -Force
+        return [pscustomobject]@{
+            Path = $path
+            ProcessName = $processName
+            PipeName = "starship-daemon-e2e-$Label-$suffix"
+        }
+    }
+
+    $env:STARSHIP_DAEMON_NO_AUTOSTART = '1'
+    $env:STARSHIP_DAEMON_PIPE = "starship-daemon-pester-missing-$([guid]::NewGuid().ToString('N'))"
+    $env:STARSHIP_DAEMON_PATH = $null
+    $env:STARSHIP_DAEMON_CACHE = $null
+    $env:STARSHIP_CONFIG = $null
+    Import-Module $script:ModulePath -Force
+}
+
+AfterAll {
+    if ($null -ne $script:SavedPreCommand) {
+        Set-Item -Path function:global:Invoke-Starship-PreCommand -Value $script:SavedPreCommand
+    } else {
+        Remove-Item -Path function:global:Invoke-Starship-PreCommand -ErrorAction SilentlyContinue
+    }
+    Remove-Module starship-daemon -Force -ErrorAction SilentlyContinue
+    foreach ($key in $script:SavedEnvironment.Keys) {
+        [Environment]::SetEnvironmentVariable($key, $script:SavedEnvironment[$key])
+    }
+    if ([System.IO.Directory]::Exists($script:TempRoot)) {
+        Remove-Item -LiteralPath $script:TempRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
-Describe 'Start-StarshipDaemon working directory' {
+BeforeEach {
+    $env:STARSHIP_DAEMON_NO_AUTOSTART = '1'
+    $env:STARSHIP_DAEMON_PIPE = "starship-daemon-pester-$([guid]::NewGuid().ToString('N'))"
+    $env:STARSHIP_DAEMON_CACHE = $null
+    $env:STARSHIP_CONFIG = $null
+    [StarshipDaemon.Client.PromptClient]::ResetSession()
+}
+
+AfterEach {
+    [StarshipDaemon.Client.PromptClient]::ResetSession()
+    foreach ($server in @($script:ActiveServers)) {
+        try {
+            $server.PowerShell.Stop()
+        } catch {
+        }
+        try {
+            $server.PowerShell.Dispose()
+        } catch {
+        }
+        $null = $script:ActiveServers.Remove($server)
+    }
+}
+
+Describe 'module contract' {
+    It 'exports the prompt and management functions' {
+        foreach ($name in 'prompt', 'Start-StarshipDaemon', 'Stop-StarshipDaemon',
+            'Restart-StarshipDaemon', 'Clear-StarshipDaemonCache', 'Get-StarshipDaemonTimings') {
+            $command = Get-Command -Name $name -ErrorAction SilentlyContinue
+            $command | Should -Not -BeNullOrEmpty
+        }
+        (Get-Command prompt).CommandType | Should -Be 'Function'
+        (Get-Module starship-daemon).OnRemove | Should -Not -BeNullOrEmpty
+    }
+
+    It 'contains no runtime protocol implementation or compilation' {
+        $source = [System.IO.File]::ReadAllText($script:ModulePath)
+        foreach ($forbidden in 'Add-Type', 'SHA256', 'StarshipFrame', 'Set-PSReadLineOption',
+            'Get-Process', 'Start-Process', 'Get-Command', 'Join-Path', 'Test-Path') {
+            $source | Should -Not -Match ([regex]::Escape($forbidden))
+        }
+        [System.IO.File]::Exists((Join-Path $script:Stage 'StarshipDaemon.Client.dll')) | Should -BeTrue
+    }
+
+    It 'imports with an empty daemon path and auto-start enabled' {
+        $outputPath = Join-Path $script:TempRoot ("empty-path-$([guid]::NewGuid().ToString('N')).out")
+        $script = @"
+`$env:STARSHIP_DAEMON_NO_AUTOSTART = `$null
+`$env:STARSHIP_DAEMON_PATH = `$null
+`$env:STARSHIP_DAEMON_PIPE = 'starship-daemon-empty-path-missing'
+Import-Module $(ConvertTo-SingleQuoted $script:ModulePath) -Force
+[System.IO.File]::WriteAllText($(ConvertTo-SingleQuoted $outputPath), 'ok')
+"@
+
+        $result = Invoke-ChildPowerShell -ScriptText $script
+
+        $result.ExitCode | Should -Be 0
+        [System.IO.File]::ReadAllText($outputPath) | Should -BeExactly 'ok'
+    }
+
+    It 'does not replace an existing PreCommand hook during import' {
+        $outputPath = Join-Path $script:TempRoot ("hook-$([guid]::NewGuid().ToString('N')).out")
+        $markerPath = Join-Path $script:TempRoot ("hook-marker-$([guid]::NewGuid().ToString('N')).txt")
+        $script = @"
+`$env:STARSHIP_DAEMON_NO_AUTOSTART = '1'
+`$env:STARSHIP_DAEMON_PIPE = 'starship-daemon-hook-missing'
+function global:Invoke-Starship-PreCommand {
+    [System.IO.File]::AppendAllText($(ConvertTo-SingleQuoted $markerPath), 'called')
+}
+Import-Module $(ConvertTo-SingleQuoted $script:ModulePath) -Force
+`$rendered = prompt
+[System.IO.File]::WriteAllText($(ConvertTo-SingleQuoted $outputPath), `$rendered)
+"@
+
+        $result = Invoke-ChildPowerShell -ScriptText $script
+
+        $result.ExitCode | Should -Be 0
+        [System.IO.File]::ReadAllText($markerPath) | Should -BeExactly 'called'
+        [System.IO.File]::ReadAllText($outputPath) | Should -Match '^PS .+> $'
+    }
+
+    It 'does not initialize PSReadLine from the background prewarm thread' {
+        $outputPath = Join-Path $script:TempRoot ("psreadline-$([guid]::NewGuid().ToString('N')).out")
+        $script = @"
+`$env:STARSHIP_DAEMON_NO_AUTOSTART = '1'
+`$env:STARSHIP_DAEMON_PATH = `$null
+`$env:STARSHIP_DAEMON_PIPE = 'starship-daemon-psreadline-missing'
+Import-Module PSReadLine -ErrorAction Stop
+Import-Module $(ConvertTo-SingleQuoted $script:ModulePath) -Force
+[System.Threading.Thread]::Sleep(400)
+try {
+    Set-PSReadLineOption -ContinuationPrompt '| '
+    Set-PSReadLineKeyHandler -Key Shift+Tab -Function MenuComplete
+    `$null = prompt
+    [System.IO.File]::WriteAllText($(ConvertTo-SingleQuoted $outputPath), 'ok')
+} catch {
+    [System.IO.File]::WriteAllText($(ConvertTo-SingleQuoted $outputPath), `$_.Exception.ToString())
+    exit 1
+}
+"@
+
+        $result = Invoke-ChildPowerShell -ScriptText $script
+        $content = [System.IO.File]::ReadAllText($outputPath)
+
+        $result.ExitCode | Should -Be 0 -Because $content
+        $content | Should -BeExactly 'ok'
+    }
+}
+
+Describe 'prompt and request cache' {
+    It 'renders daemon responses and preserves LASTEXITCODE' {
+        $env:STARSHIP_DAEMON_PIPE = "starship-daemon-pester-$([guid]::NewGuid().ToString('N'))"
+        $server = Start-FakePipeServer -PipeName $env:STARSHIP_DAEMON_PIPE -Responses @('bench> ', 'next> ') -RequestsPerConnection 2
+        $global:LASTEXITCODE = 42
+
+        $first = prompt
+        $second = prompt
+
+        $first | Should -BeExactly 'bench> '
+        $second | Should -BeExactly 'next> '
+        $global:LASTEXITCODE | Should -Be 42
+        $frames = @(Complete-FakePipeServer $server)
+        $frames.Count | Should -Be 2
+        $firstRequest = Get-RequestInfo $frames[0]
+        $firstRequest.Kind | Should -Be 1
+        $firstRequest.Cwd | Should -Be $PWD.ProviderPath
+        $firstRequest.ExitCode | Should -Be 0
+        $firstRequest.Width | Should -BeGreaterThan 0
+        $firstRequest.Keymap | Should -BeIn @('vi', 'emacs')
+    }
+
+    It 'sends config only when it changes and reflects the disable-cache switch' {
+        $env:STARSHIP_DAEMON_PIPE = "starship-daemon-pester-$([guid]::NewGuid().ToString('N'))"
+        $server = Start-FakePipeServer -PipeName $env:STARSHIP_DAEMON_PIPE -Responses @('one', 'two', 'three') -RequestsPerConnection 3
+
+        prompt | Should -BeExactly 'one'
+        $env:STARSHIP_CONFIG = 'C:\starship-test.toml'
+        $env:STARSHIP_DAEMON_CACHE = '0'
+        prompt | Should -BeExactly 'two'
+        $env:STARSHIP_DAEMON_CACHE = $null
+        prompt | Should -BeExactly 'three'
+
+        $frames = @(Complete-FakePipeServer $server)
+        $requests = @($frames | ForEach-Object { Get-RequestInfo $_ })
+        $requests[0].Config | Should -BeNullOrEmpty
+        $requests[0].DisableCache | Should -BeFalse
+        $requests[1].Config | Should -Be 'C:\starship-test.toml'
+        $requests[1].DisableCache | Should -BeTrue
+        $requests[2].Config | Should -BeNullOrEmpty
+        $requests[2].DisableCache | Should -BeFalse
+    }
+
+    It 'calls a profile PreCommand hook before rendering' {
+        function global:Invoke-Starship-PreCommand {
+            $global:PreCommandCalls = 1 + $global:PreCommandCalls
+        }
+        $global:PreCommandCalls = 0
+        $env:STARSHIP_DAEMON_PIPE = "starship-daemon-pester-$([guid]::NewGuid().ToString('N'))"
+        $server = Start-FakePipeServer -PipeName $env:STARSHIP_DAEMON_PIPE -Responses @('hooked> ')
+
+        try {
+            prompt | Should -BeExactly 'hooked> '
+            $global:PreCommandCalls | Should -Be 1
+        } finally {
+            $null = Complete-FakePipeServer $server
+        }
+    }
+
+    It 'falls back and latches down when the daemon is unreachable' {
+        $missingPipe = "starship-daemon-pester-missing-$([guid]::NewGuid().ToString('N'))"
+        $env:STARSHIP_DAEMON_PIPE = $missingPipe
+        [StarshipDaemon.Client.PromptClient]::Reset()
+        $expected = "PS $($PWD.ProviderPath)> "
+
+        prompt | Should -BeExactly $expected
+        prompt | Should -BeExactly $expected
+
+        [StarshipDaemon.Client.PromptClient]::Reset()
+    }
+}
+
+Describe 'management commands against fake pipes' {
+    It 'clears the cache with a dedicated clear frame and resets the down latch' {
+        $env:STARSHIP_DAEMON_PIPE = "starship-daemon-pester-$([guid]::NewGuid().ToString('N'))"
+        $fallback = "PS $($PWD.ProviderPath)> "
+        prompt | Should -BeExactly $fallback
+
+        $clearServer = Start-FakePipeServer -PipeName $env:STARSHIP_DAEMON_PIPE -Responses @('OK')
+        { Clear-StarshipDaemonCache } | Should -Not -Throw
+        $clearFrames = @(Complete-FakePipeServer $clearServer)
+        $clearRequest = Get-RequestInfo $clearFrames[0]
+        $clearRequest.Kind | Should -Be 3
+        $clearRequest.Cwd | Should -Be '.'
+        $clearRequest.ExitCode | Should -Be 0
+        $clearRequest.Keymap | Should -BeNullOrEmpty
+        $clearRequest.Width | Should -Be 120
+        $clearRequest.Config | Should -BeNullOrEmpty
+        $clearRequest.DisableCache | Should -BeFalse
+
+        $promptServer = Start-FakePipeServer -PipeName $env:STARSHIP_DAEMON_PIPE -Responses @('after-clear> ')
+        prompt | Should -BeExactly 'after-clear> '
+        $null = Complete-FakePipeServer $promptServer
+    }
+
+    It 'reports unexpected clear responses as terminating errors' {
+        $env:STARSHIP_DAEMON_PIPE = "starship-daemon-pester-$([guid]::NewGuid().ToString('N'))"
+        $server = Start-FakePipeServer -PipeName $env:STARSHIP_DAEMON_PIPE -Responses @('NOPE')
+
+        { Clear-StarshipDaemonCache } | Should -Throw -ExpectedMessage '*unexpected cache-clear response*'
+        $null = Complete-FakePipeServer $server
+    }
+
+    It 'reports an unreachable daemon for clear and timings' {
+        $env:STARSHIP_DAEMON_PIPE = "starship-daemon-pester-missing-$([guid]::NewGuid().ToString('N'))"
+
+        { Clear-StarshipDaemonCache } | Should -Throw -ExpectedMessage '*not reachable*'
+        { Get-StarshipDaemonTimings -Cwd '/repo' } | Should -Throw -ExpectedMessage '*not reachable*'
+    }
+
+    It 'requests and returns daemon timings' {
+        $env:STARSHIP_DAEMON_PIPE = "starship-daemon-pester-$([guid]::NewGuid().ToString('N'))"
+        $env:STARSHIP_CONFIG = 'C:\timing-config.toml'
+        $server = Start-FakePipeServer -PipeName $env:STARSHIP_DAEMON_PIPE -Responses @('timing report')
+
+        $report = Get-StarshipDaemonTimings -Cwd 'C:\repo' -ExitCode 7 -Keymap vi
+
+        $report | Should -BeExactly 'timing report'
+        $frames = @(Complete-FakePipeServer $server)
+        $request = Get-RequestInfo $frames[0]
+        $request.Kind | Should -Be 2
+        $request.Cwd | Should -Be 'C:\repo'
+        $request.ExitCode | Should -Be 7
+        $request.Keymap | Should -Be 'vi'
+        $request.Config | Should -Be 'C:\timing-config.toml'
+        $request.Width | Should -BeGreaterThan 0
+    }
+}
+
+Describe 'startup hygiene' {
+    It 'does not load Utility, Management, or PSReadLine during import and prompt allocation' {
+        $missingPipe = "starship-daemon-hygiene-$([guid]::NewGuid().ToString('N'))"
+        $outputPath = Join-Path $script:TempRoot ("hygiene-$([guid]::NewGuid().ToString('N')).out")
+        $script = @"
+`$env:STARSHIP_DAEMON_NO_AUTOSTART = '1'
+`$env:STARSHIP_DAEMON_PIPE = $(ConvertTo-SingleQuoted $missingPipe)
+Import-Module $(ConvertTo-SingleQuoted $script:ModulePath) -Force
+`$rendered = prompt
+`$names = [string[]]@((Get-Module).Name)
+[System.IO.File]::WriteAllLines($(ConvertTo-SingleQuoted $outputPath), [string[]]@(`$rendered) + `$names)
+"@
+
+        $result = Invoke-ChildPowerShell -ScriptText $script
+
+        $result.ExitCode | Should -Be 0 -Because $result.StdErr
+        $lines = [System.IO.File]::ReadAllLines($outputPath)
+        $lines[0] | Should -Match '^PS .+> $'
+        $loaded = @($lines | Select-Object -Skip 1)
+        $loaded | Should -Not -Contain 'Microsoft.PowerShell.Utility'
+        $loaded | Should -Not -Contain 'Microsoft.PowerShell.Management'
+        $loaded | Should -Not -Contain 'PSReadLine'
+    }
+}
+
+Describe 'daemon process integration' {
     BeforeAll {
-        $script:OriginalDaemonPath = & (Get-Module starship-daemon) { $script:DaemonPath }
-        $script:OriginalLocation = (Get-Location).Path
-        $script:OriginalPath = $env:PATH
-    }
-
-    AfterAll {
-        & (Get-Module starship-daemon) { param($p) $script:DaemonPath = $p } $script:OriginalDaemonPath
-    }
-
-    BeforeEach {
-        # No real daemon uses this name, so the Get-Process guard cannot skip the
-        # launch for an unrelated reason.
-        & (Get-Module starship-daemon) { $script:DaemonPath = 'starship-daemon-notarealdaemon.exe' }
-        Mock -ModuleName starship-daemon Start-Process { }
-    }
-
-    AfterEach {
-        Set-Location -LiteralPath $script:OriginalLocation
-        $env:PATH = $script:OriginalPath
-    }
-
-    It 'parks an absolute daemon path' {
-        & (Get-Module starship-daemon) { $script:DaemonPath = 'C:\fake\starship-daemon-notarealdaemon.exe' }
-        Mock -ModuleName starship-daemon Get-StarshipDaemonWorkingDir { 'C:\fake-park' }
-        & (Get-Module starship-daemon) { Start-StarshipDaemon }
-        Should -Invoke -ModuleName starship-daemon Start-Process -Times 1 -Exactly -ParameterFilter {
-            $FilePath -eq 'C:\fake\starship-daemon-notarealdaemon.exe' -and
-            $WorkingDirectory -eq 'C:\fake-park'
+        $script:RealDaemon = $null
+        if (-not [string]::IsNullOrEmpty($env:STARSHIP_DAEMON_TEST_EXE) -and
+            [System.IO.File]::Exists($env:STARSHIP_DAEMON_TEST_EXE)) {
+            $script:RealDaemon = $env:STARSHIP_DAEMON_TEST_EXE
         }
     }
 
-    It 'resolves a bare relative daemon path before parking' {
-        $name = "starship-daemon-test-$([guid]::NewGuid().ToString('N')).exe"
-        $exe = Join-Path $TestDrive $name
-        Set-Content -LiteralPath $exe -Value ''
-        Set-Location -LiteralPath $TestDrive
-        & (Get-Module starship-daemon) { param($p) $script:DaemonPath = $p } $name
-        Mock -ModuleName starship-daemon Get-StarshipDaemonWorkingDir { 'C:\fake-park' }
-        & (Get-Module starship-daemon) { Start-StarshipDaemon }
-        Should -Invoke -ModuleName starship-daemon Start-Process -Times 1 -Exactly -ParameterFilter {
-            $FilePath -eq $exe -and $WorkingDirectory -eq 'C:\fake-park'
-        }
-    }
-
-    It 'resolves a PATH daemon name before parking' {
-        $pathDir = Join-Path $TestDrive 'path-resolve'
-        New-Item -ItemType Directory -Path $pathDir -Force | Out-Null
-        $exe = Join-Path $pathDir 'sd-path-daemon.exe'
-        Copy-Item -LiteralPath (Get-Command where.exe).Source $exe
-        $env:PATH = "$pathDir;$env:PATH"
-        & (Get-Module starship-daemon) { $script:DaemonPath = 'sd-path-daemon.exe' }
-        Mock -ModuleName starship-daemon Get-StarshipDaemonWorkingDir { 'C:\fake-park' }
-        & (Get-Module starship-daemon) { Start-StarshipDaemon }
-        Should -Invoke -ModuleName starship-daemon Start-Process -Times 1 -Exactly -ParameterFilter {
-            $FilePath -eq $exe -and $WorkingDirectory -eq 'C:\fake-park'
-        }
-    }
-
-    It 'prefers PATH over cwd for a bare daemon name' {
-        $cwdDir = Join-Path $TestDrive 'cwd'
-        $pathDir = Join-Path $TestDrive 'path'
-        New-Item -ItemType Directory -Path $cwdDir, $pathDir -Force | Out-Null
-        $source = (Get-Command where.exe).Source
-        Copy-Item -LiteralPath $source (Join-Path $cwdDir 'sd-shadow-check.exe')
-        Copy-Item -LiteralPath $source (Join-Path $pathDir 'sd-shadow-check.exe')
-        $env:PATH = "$pathDir;$env:PATH"
-        Set-Location -LiteralPath $cwdDir
-        & (Get-Module starship-daemon) { $script:DaemonPath = 'sd-shadow-check.exe' }
-        Mock -ModuleName starship-daemon Get-StarshipDaemonWorkingDir { 'C:\fake-park' }
-        & (Get-Module starship-daemon) { Start-StarshipDaemon }
-        $expected = Join-Path $pathDir 'sd-shadow-check.exe'
-        Should -Invoke -ModuleName starship-daemon Start-Process -Times 1 -Exactly -ParameterFilter {
-            $FilePath -eq $expected -and $WorkingDirectory -eq 'C:\fake-park'
-        }
-    }
-
-    It 'ignores an invalid cwd file when PATH has the daemon' {
-        $cwdDir = Join-Path $TestDrive 'cwd-invalid'
-        $pathDir = Join-Path $TestDrive 'path-valid'
-        New-Item -ItemType Directory -Path $cwdDir, $pathDir -Force | Out-Null
-        Set-Content -LiteralPath (Join-Path $cwdDir 'sd-shadow-check.exe') -Value 'not an exe'
-        Copy-Item -LiteralPath (Get-Command where.exe).Source (Join-Path $pathDir 'sd-shadow-check.exe')
-        $env:PATH = "$pathDir;$env:PATH"
-        Set-Location -LiteralPath $cwdDir
-        & (Get-Module starship-daemon) { $script:DaemonPath = 'sd-shadow-check.exe' }
-        Mock -ModuleName starship-daemon Get-StarshipDaemonWorkingDir { 'C:\fake-park' }
-        & (Get-Module starship-daemon) { Start-StarshipDaemon }
-        $expected = Join-Path $pathDir 'sd-shadow-check.exe'
-        Should -Invoke -ModuleName starship-daemon Start-Process -Times 1 -Exactly -ParameterFilter {
-            $FilePath -eq $expected -and $WorkingDirectory -eq 'C:\fake-park'
-        }
-    }
-
-    It 'resolves a root-relative daemon path before parking' {
-        $exe = Join-Path $TestDrive 'root-relative-daemon.exe'
-        Set-Content -LiteralPath $exe -Value ''
-        $full = (Get-Item -LiteralPath $exe).FullName
-        $driveRoot = [System.IO.Path]::GetPathRoot($full)
-        $callerRoot = [System.IO.Path]::GetPathRoot((Get-Location).Path)
-        if ($driveRoot -notmatch '^[A-Za-z]:[\\/]$' -or $driveRoot -ne $callerRoot) {
-            Set-ItResult -Skipped -Because 'TestDrive is not on the same local drive as the caller'
+    It 'imports with no autostart without launching a process or connecting to the pipe' {
+        $daemon = New-DaemonCopy -Label 'noauto'
+        if ($null -eq $daemon) {
+            Set-ItResult -Skipped -Because 'STARSHIP_DAEMON_TEST_EXE is not set'
             return
         }
-        $rootRelative = $full.Substring($driveRoot.Length - 1)
-        & (Get-Module starship-daemon) { param($p) $script:DaemonPath = $p } $rootRelative
-        Mock -ModuleName starship-daemon Get-StarshipDaemonWorkingDir { 'C:\fake-park' }
-        & (Get-Module starship-daemon) { Start-StarshipDaemon }
-        Should -Invoke -ModuleName starship-daemon Start-Process -Times 1 -Exactly -ParameterFilter {
-            $FilePath -eq $full -and $WorkingDirectory -eq 'C:\fake-park'
+        $readyOutput = Join-Path $script:TempRoot ("noauto-$([guid]::NewGuid().ToString('N')).out")
+        $probe = Start-ConnectionProbe -PipeName $daemon.PipeName -TimeoutMilliseconds 750
+        $script = @"
+`$env:STARSHIP_DAEMON_NO_AUTOSTART = '1'
+`$env:STARSHIP_DAEMON_PATH = $(ConvertTo-SingleQuoted $daemon.Path)
+`$env:STARSHIP_DAEMON_PIPE = $(ConvertTo-SingleQuoted $daemon.PipeName)
+Import-Module $(ConvertTo-SingleQuoted $script:ModulePath) -Force
+[System.IO.File]::WriteAllText($(ConvertTo-SingleQuoted $readyOutput), 'imported')
+"@
+
+        try {
+            $result = Invoke-ChildPowerShell -ScriptText $script
+            $result.ExitCode | Should -Be 0 -Because $result.StdErr
+            [System.IO.File]::Exists($readyOutput) | Should -BeTrue
+            (Get-ProcessCountByName $daemon.ProcessName) | Should -Be 0
+            (Complete-ConnectionProbe $probe) | Should -Be 'idle'
+        } finally {
+            $null = [StarshipDaemon.Client.DaemonClient]::Stop($daemon.Path)
         }
     }
 
-    It 'does not treat wildcard characters as a PATH search' {
-        $pathDir = Join-Path $TestDrive 'wildcard-path'
-        New-Item -ItemType Directory -Path $pathDir -Force | Out-Null
-        Copy-Item -LiteralPath (Get-Command where.exe).Source (Join-Path $pathDir 'sd-wildcard-a.exe')
-        $env:PATH = "$pathDir;$env:PATH"
-        & (Get-Module starship-daemon) { $script:DaemonPath = 'sd-wildcard-*' }
-        Mock -ModuleName starship-daemon Get-StarshipDaemonWorkingDir { 'C:\fake-park' }
-        & (Get-Module starship-daemon) { Start-StarshipDaemon }
-        Should -Invoke -ModuleName starship-daemon Start-Process -Times 1 -Exactly -ParameterFilter {
-            $FilePath -eq 'sd-wildcard-*' -and -not $WorkingDirectory
+    It 'auto-starts one daemon, then skips launching when an import follows' {
+        $daemon = New-DaemonCopy -Label 'auto'
+        if ($null -eq $daemon) {
+            Set-ItResult -Skipped -Because 'STARSHIP_DAEMON_TEST_EXE is not set'
+            return
+        }
+        $firstOutput = Join-Path $script:TempRoot ("auto-$([guid]::NewGuid().ToString('N')).out")
+        $startScript = @"
+`$env:STARSHIP_DAEMON_NO_AUTOSTART = `$null
+`$env:STARSHIP_DAEMON_PATH = $(ConvertTo-SingleQuoted $daemon.Path)
+`$env:STARSHIP_DAEMON_PIPE = $(ConvertTo-SingleQuoted $daemon.PipeName)
+`$env:STARSHIP_CONFIG = $(ConvertTo-SingleQuoted $script:TestConfigPath)
+Import-Module $(ConvertTo-SingleQuoted $script:ModulePath) -Force
+[System.IO.File]::WriteAllText($(ConvertTo-SingleQuoted $firstOutput), 'imported')
+"@
+
+        try {
+            $first = Invoke-ChildPowerShell -ScriptText $startScript
+            $first.ExitCode | Should -Be 0 -Because $first.StdErr
+            (Wait-ProcessCount -Name $daemon.ProcessName -Expected 1) | Should -BeTrue
+            (Get-ProcessCountByName $daemon.ProcessName) | Should -Be 1
+
+            $markerType = [StarshipDaemon.Client.PromptClient].Assembly.GetType('StarshipDaemon.Client.RunningDaemonMarker')
+            $markerProbe = $markerType.GetMethod('IsPresent', [System.Reflection.BindingFlags]'Public,Static')
+            $markerPresent = $false
+            $markerDeadline = [DateTime]::UtcNow.AddSeconds(3)
+            while ([DateTime]::UtcNow -lt $markerDeadline) {
+                if ($markerProbe.Invoke($null, @($daemon.ProcessName))) {
+                    $markerPresent = $true
+                    break
+                }
+                [System.Threading.Thread]::Sleep(25)
+            }
+            $markerPresent | Should -BeTrue
+
+            $secondOutput = Join-Path $script:TempRoot ("auto-$([guid]::NewGuid().ToString('N')).out")
+            $promptScript = @"
+`$env:STARSHIP_DAEMON_NO_AUTOSTART = `$null
+`$env:STARSHIP_DAEMON_PATH = $(ConvertTo-SingleQuoted $daemon.Path)
+`$env:STARSHIP_DAEMON_PIPE = $(ConvertTo-SingleQuoted $daemon.PipeName)
+`$env:STARSHIP_CONFIG = $(ConvertTo-SingleQuoted $script:TestConfigPath)
+Import-Module $(ConvertTo-SingleQuoted $script:ModulePath) -Force
+`$rendered = ''
+for (`$i = 0; `$i -lt 100; `$i++) {
+    `$candidate = prompt
+    `$fallback = "PS `$(`$PWD.ProviderPath)> "
+    if (`$candidate -ne `$fallback) { `$rendered = `$candidate; break }
+    [StarshipDaemon.Client.PromptClient]::Disconnect()
+    [StarshipDaemon.Client.PromptClient]::Reset()
+    [System.Threading.Thread]::Sleep(25)
+}
+[System.IO.File]::WriteAllText($(ConvertTo-SingleQuoted $secondOutput), `$rendered)
+"@
+            $second = Invoke-ChildPowerShell -ScriptText $promptScript
+            $second.ExitCode | Should -Be 0 -Because $second.StdErr
+            (Get-ProcessCountByName $daemon.ProcessName) | Should -Be 1
+            $rendered = [System.IO.File]::ReadAllText($secondOutput)
+            $rendered | Should -Not -BeNullOrEmpty
+        } finally {
+            $null = [StarshipDaemon.Client.DaemonClient]::Stop($daemon.Path)
+            $null = Wait-ProcessCount -Name $daemon.ProcessName -Expected 0
         }
     }
 
-    It 'escapes wildcard characters in the process name guard' {
-        & (Get-Module starship-daemon) { $script:DaemonPath = 'C:\fake\sd[1].exe' }
-        Mock -ModuleName starship-daemon Get-Process { }
-        & (Get-Module starship-daemon) { Start-StarshipDaemon }
-        Should -Invoke -ModuleName starship-daemon Get-Process -Times 1 -Exactly -ParameterFilter {
-            $Name -eq 'sd`[1`]'
+    It 'manages a real daemon for start, clear, timings, stop, and restart' {
+        $daemon = New-DaemonCopy -Label 'manage'
+        if ($null -eq $daemon) {
+            Set-ItResult -Skipped -Because 'STARSHIP_DAEMON_TEST_EXE is not set'
+            return
         }
-    }
+        $outputPath = Join-Path $script:TempRoot ("manage-$([guid]::NewGuid().ToString('N')).out")
+        $script = @"
+`$env:STARSHIP_DAEMON_NO_AUTOSTART = '1'
+`$env:STARSHIP_DAEMON_PATH = $(ConvertTo-SingleQuoted $daemon.Path)
+`$env:STARSHIP_DAEMON_PIPE = $(ConvertTo-SingleQuoted $daemon.PipeName)
+`$env:STARSHIP_CONFIG = $(ConvertTo-SingleQuoted $script:TestConfigPath)
+function Get-DaemonCount {
+    `$items = [System.Diagnostics.Process]::GetProcessesByName($(ConvertTo-SingleQuoted $daemon.ProcessName))
+    `$count = `$items.Count
+    foreach (`$item in `$items) { `$item.Dispose() }
+    return `$count
+}
+Import-Module $(ConvertTo-SingleQuoted $script:ModulePath) -Force
 
-    It 'keeps old launch behavior for an unresolvable relative daemon path' {
-        Set-Location -LiteralPath $TestDrive
-        & (Get-Module starship-daemon) { $script:DaemonPath = 'no-such-daemon' }
-        Mock -ModuleName starship-daemon Get-StarshipDaemonWorkingDir { 'C:\fake-park' }
-        & (Get-Module starship-daemon) { Start-StarshipDaemon }
-        Should -Invoke -ModuleName starship-daemon Start-Process -Times 1 -Exactly -ParameterFilter {
-            $FilePath -eq 'no-such-daemon' -and -not $WorkingDirectory
-        }
-    }
-
-    It 'omits WorkingDirectory when no safe directory exists' {
-        & (Get-Module starship-daemon) { $script:DaemonPath = 'C:\fake\starship-daemon-notarealdaemon.exe' }
-        Mock -ModuleName starship-daemon Get-StarshipDaemonWorkingDir { }
-        & (Get-Module starship-daemon) { Start-StarshipDaemon }
-        Should -Invoke -ModuleName starship-daemon Start-Process -Times 1 -Exactly -ParameterFilter {
-            $FilePath -eq 'C:\fake\starship-daemon-notarealdaemon.exe' -and -not $WorkingDirectory
-        }
-    }
-
-    It 'does not launch when a daemon is already running' {
-        & (Get-Module starship-daemon) { $script:DaemonPath = 'C:\fake\starship-daemon-notarealdaemon.exe' }
-        Mock -ModuleName starship-daemon Get-Process { [pscustomobject]@{ Id = 1 } }
-        & (Get-Module starship-daemon) { Start-StarshipDaemon }
-        Should -Invoke -ModuleName starship-daemon Start-Process -Times 0 -Exactly
-    }
+Start-StarshipDaemon
+`$started = `$false
+for (`$i = 0; `$i -lt 100; `$i++) {
+    if ((Get-DaemonCount) -eq 1) { `$started = `$true; break }
+    [System.Threading.Thread]::Sleep(25)
 }
 
-Describe 'Stop-StarshipDaemon' {
-    BeforeAll {
-        $script:OriginalDaemonPath = & (Get-Module starship-daemon) { $script:DaemonPath }
-    }
-
-    AfterAll {
-        & (Get-Module starship-daemon) { param($p) $script:DaemonPath = $p } $script:OriginalDaemonPath
-    }
-
-    BeforeEach {
-        & (Get-Module starship-daemon) { $script:DaemonPath = 'C:\fake\starship-daemon-notarealdaemon.exe' }
-        $global:SdStopPollCount = 0
-    }
-
-    AfterEach {
-        Remove-Variable -Name SdStopPollCount -Scope Global -ErrorAction SilentlyContinue
-    }
-
-    It 'waits for the process to exit before restarting' {
-        Mock -ModuleName starship-daemon Stop-Process { }
-        Mock -ModuleName starship-daemon Start-Sleep { }
-        Mock -ModuleName starship-daemon Start-Process { }
-        Mock -ModuleName starship-daemon Get-Process {
-            $global:SdStopPollCount++
-            if ($global:SdStopPollCount -le 3) { [pscustomobject]@{ Id = 1 } }
-        }
-        & (Get-Module starship-daemon) { Restart-StarshipDaemon }
-        $global:SdStopPollCount | Should -Be 5
-        Should -Invoke -ModuleName starship-daemon Start-Sleep -Times 2 -Exactly
-        Should -Invoke -ModuleName starship-daemon Start-Process -Times 1 -Exactly
-    }
-
-    It 'warns when the process does not exit' {
-        Mock -ModuleName starship-daemon Write-Warning { }
-        Mock -ModuleName starship-daemon Stop-Process { }
-        Mock -ModuleName starship-daemon Start-Sleep { }
-        Mock -ModuleName starship-daemon Get-Process { [pscustomobject]@{ Id = 1 } }
-        & (Get-Module starship-daemon) { Stop-StarshipDaemon }
-        Should -Invoke -ModuleName starship-daemon Start-Sleep -Times 50 -Exactly
-        Should -Invoke -ModuleName starship-daemon Write-Warning -Times 1 -Exactly
+`$cleared = `$false
+for (`$i = 0; `$i -lt 20; `$i++) {
+    try {
+        Clear-StarshipDaemonCache
+        `$cleared = `$true
+        break
+    } catch {
+        [System.Threading.Thread]::Sleep(50)
     }
 }
+`$timingsOk = `$false
+try {
+    `$report = Get-StarshipDaemonTimings -Cwd `$PWD.ProviderPath
+    `$timingsOk = `$report.Length -gt 0
+} catch {
+}
 
-Describe 'Test-FullyQualifiedPath' {
-    It 'accepts drive-qualified, UNC, and device paths' {
-        foreach ($p in @('C:\x', 'c:/x', '\\server\share\x', '\\?\C:\x', '//server/share/x')) {
-            & (Get-Module starship-daemon) { param($q) Test-FullyQualifiedPath $q } $p |
-                Should -BeTrue -Because "'$p' is fully qualified"
-        }
-    }
+Stop-StarshipDaemon
+`$afterStop = Get-DaemonCount
 
-    It 'rejects root-relative, drive-relative, and plain names' {
-        foreach ($p in @('\foo.exe', 'C:foo.exe', 'foo.exe', '.\foo.exe', '..\foo.exe', '', 'sub\foo.exe')) {
-            & (Get-Module starship-daemon) { param($q) Test-FullyQualifiedPath $q } $p |
-                Should -BeFalse -Because "'$p' needs resolution"
+Start-StarshipDaemon
+`$restarted = `$false
+for (`$i = 0; `$i -lt 100; `$i++) {
+    if ((Get-DaemonCount) -eq 1) { `$restarted = `$true; break }
+    [System.Threading.Thread]::Sleep(25)
+}
+
+Restart-StarshipDaemon
+`$afterRestart = 0
+for (`$i = 0; `$i -lt 100; `$i++) {
+    `$afterRestart = Get-DaemonCount
+    if (`$afterRestart -eq 1) { break }
+    [System.Threading.Thread]::Sleep(25)
+}
+
+[System.IO.File]::WriteAllLines($(ConvertTo-SingleQuoted $outputPath), [string[]]@(
+    "started=`$started",
+    "cleared=`$cleared",
+    "timings=`$timingsOk",
+    "afterStop=`$afterStop",
+    "afterRestart=`$afterRestart"
+))
+"@
+
+        try {
+            $result = Invoke-ChildPowerShell -ScriptText $script
+            $result.ExitCode | Should -Be 0
+            $lines = [System.IO.File]::ReadAllLines($outputPath)
+            $lines | Should -Contain 'started=True'
+            $lines | Should -Contain 'cleared=True'
+            $lines | Should -Contain 'timings=True'
+            $lines | Should -Contain 'afterStop=0'
+            $lines | Should -Contain 'afterRestart=1'
+        } finally {
+            $null = [StarshipDaemon.Client.DaemonClient]::Stop($daemon.Path)
+            $null = Wait-ProcessCount -Name $daemon.ProcessName -Expected 0
         }
     }
 }
-
-Describe 'Get-StarshipDaemonWorkingDir' {
-    BeforeAll {
-        $script:OriginalLocation = (Get-Location).Path
-    }
-
-    AfterEach {
-        Set-Location -LiteralPath $script:OriginalLocation
-    }
-
-    BeforeEach {
-        $base = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
-        New-Item -ItemType Directory -Path $base -Force | Out-Null
-    }
-
-    It 'returns the first valid candidate as an absolute path' {
-        $first = Join-Path $base 'first'
-        $second = Join-Path $base 'second'
-        New-Item -ItemType Directory -Path $first, $second -Force | Out-Null
-        $got = & (Get-Module starship-daemon) { param($c) Get-StarshipDaemonWorkingDir -Candidates $c } @($first, $second)
-        $got | Should -Be $first
-        [System.IO.Path]::IsPathRooted($got) | Should -BeTrue
-    }
-
-    It 'skips blank, missing, and file candidates' {
-        $file = Join-Path $base 'file.txt'
-        Set-Content -LiteralPath $file -Value 'x'
-        $safe = Join-Path $base 'safe'
-        New-Item -ItemType Directory -Path $safe -Force | Out-Null
-        $got = & (Get-Module starship-daemon) { param($c) Get-StarshipDaemonWorkingDir -Candidates $c } @(
-            '', '   ', (Join-Path $base 'missing'), $file, $safe
-        )
-        $got | Should -Be $safe
-    }
-
-    It 'skips a candidate inside a repo' {
-        $repo = Join-Path $base 'repo'
-        $safe = Join-Path $base 'safe'
-        New-Item -ItemType Directory -Path $repo, (Join-Path $repo '.git'), $safe -Force | Out-Null
-        $got = & (Get-Module starship-daemon) { param($c) Get-StarshipDaemonWorkingDir -Candidates $c } @($repo, $safe)
-        $got | Should -Be $safe
-    }
-
-    It 'skips a candidate whose ancestor is a repo' {
-        $repo = Join-Path $base 'repo'
-        $nested = Join-Path $repo 'work'
-        $safe = Join-Path $base 'safe'
-        New-Item -ItemType Directory -Path (Join-Path $repo '.git'), $nested, $safe -Force | Out-Null
-        $got = & (Get-Module starship-daemon) { param($c) Get-StarshipDaemonWorkingDir -Candidates $c } @($nested, $safe)
-        $got | Should -Be $safe
-    }
-
-    It 'treats a .git file as a repo, the way worktrees do' {
-        $worktree = Join-Path $base 'worktree'
-        $safe = Join-Path $base 'safe'
-        New-Item -ItemType Directory -Path $worktree, $safe -Force | Out-Null
-        Set-Content -LiteralPath (Join-Path $worktree '.git') -Value 'gitdir: C:/elsewhere'
-        $got = & (Get-Module starship-daemon) { param($c) Get-StarshipDaemonWorkingDir -Candidates $c } @($worktree, $safe)
-        $got | Should -Be $safe
-    }
-
-    It 'returns an absolute path for a relative candidate' {
-        $rel = Join-Path $base 'rel'
-        New-Item -ItemType Directory -Path $rel -Force | Out-Null
-        Set-Location -LiteralPath $base
-        $got = & (Get-Module starship-daemon) { param($c) Get-StarshipDaemonWorkingDir -Candidates $c } @('rel')
-        $got | Should -Be $rel
-        [System.IO.Path]::IsPathRooted($got) | Should -BeTrue
-    }
-
-    It 'returns nothing when every candidate is unusable' {
-        $repo = Join-Path $base 'repo'
-        $file = Join-Path $base 'file.txt'
-        New-Item -ItemType Directory -Path (Join-Path $repo '.git') -Force | Out-Null
-        Set-Content -LiteralPath $file -Value 'x'
-        $got = & (Get-Module starship-daemon) { param($c) Get-StarshipDaemonWorkingDir -Candidates $c } @(
-            '', '   ', (Join-Path $base 'missing'), $repo, $file
-        )
-        $got | Should -BeNullOrEmpty
-    }
-
-    It 'ignores non-filesystem provider paths' {
-        $safe = Join-Path $base 'safe'
-        New-Item -ItemType Directory -Path $safe -Force | Out-Null
-        $got = & (Get-Module starship-daemon) { param($c) Get-StarshipDaemonWorkingDir -Candidates $c } @('HKLM:\SOFTWARE', $safe)
-        $got | Should -Be $safe
-    }
-
-    It 'defaults to SystemRoot when it is safe' {
-        & (Get-Module starship-daemon) { Get-StarshipDaemonWorkingDir } | Should -Be $env:SystemRoot
-    }
-
-    It 'accepts an extended-length path candidate' {
-        $safe = Join-Path $base 'safe'
-        New-Item -ItemType Directory -Path $safe -Force | Out-Null
-        $extended = '\\?\' + $safe
-        $got = & (Get-Module starship-daemon) { param($c) Get-StarshipDaemonWorkingDir -Candidates $c } @($extended)
-        $got | Should -Be $extended
-    }
-}
-
-Describe 'multibyte cwd encoding' {
-    It 'encodes cwd length in UTF-8 bytes, not chars' {
-        $req = [StarshipFrame]::Build("/repo/$([char]0x65E5)$([char]0x672C)$([char]0x8A9E)", 0, '', 80, $null, [byte]0)
-        [BitConverter]::ToUInt32($req, 5) | Should -Be 15
-    }
 }

@@ -8,6 +8,33 @@ permissions:
   contents: write
 
 jobs:
+  client:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Build versioned client
+        shell: pwsh
+        run: |
+          $cargoVersion = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_NAME -ne "v$cargoVersion") {
+            throw "Release tag '$env:GITHUB_REF_NAME' does not match Cargo.toml version 'v$cargoVersion'."
+          }
+          dotnet publish client/StarshipDaemon.Client.csproj -c Release -r win-x64 --self-contained false -p:PublishReadyToRun=true -p:Version=$cargoVersion -p:ContinuousIntegrationBuild=true -o publish
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify published client tests
+        shell: pwsh
+        run: |
+          $cargoVersion = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          dotnet test tests/client/StarshipDaemon.Client.Tests.csproj -c Release -p:UsePublishedClient=true -p:ClientAssemblyPath="${{ github.workspace }}\publish\StarshipDaemon.Client.dll" -p:Version=$cargoVersion
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: starship-daemon-client
+          path: publish/StarshipDaemon.Client.dll
+
   build:
     runs-on: windows-latest
     strategy:
@@ -33,8 +60,11 @@ jobs:
           path: staging/*.exe
 
   publish:
-    needs: build
+    needs: [client, build]
     runs-on: windows-latest
+    env:
+      SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
+      SIGNING_PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -42,11 +72,71 @@ jobs:
           pattern: starship-daemon-*
           merge-multiple: true
           path: staging
-      - name: package
+      - name: Stage module
         shell: pwsh
         run: |
           Copy-Item starship-daemon.psm1 staging/
-          Compress-Archive staging/* -DestinationPath starship-daemon-$env:GITHUB_REF_NAME.zip
+          $expected = @('starship-daemon-fork.exe', 'starship-daemon-stock.exe', 'starship-daemon.psm1', 'StarshipDaemon.Client.dll')
+          $actual = @(Get-ChildItem staging -File | ForEach-Object Name | Sort-Object)
+          $wanted = @($expected | Sort-Object)
+          if (Compare-Object $wanted $actual) {
+            throw "Unexpected release staging files: $($actual -join ', ')"
+          }
+      - name: Sign client DLL
+        if: env.SIGNING_PFX_BASE64 != ''
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'starship-daemon-signing.pfx'
+          try {
+            [System.IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_PFX_BASE64))
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $signtool) { throw 'signtool.exe was not found' }
+            & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:SIGNING_PFX_PASSWORD /tr http://timestamp.digicert.com /td SHA256 staging/StarshipDaemon.Client.dll
+            if ($LASTEXITCODE -ne 0) { throw 'signtool failed to sign StarshipDaemon.Client.dll' }
+          } finally {
+            if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force }
+          }
+      - name: Pester staged release
+        shell: pwsh
+        env:
+          STARSHIP_DAEMON_NO_AUTOSTART: "1"
+          STARSHIP_DAEMON_TEST_EXE: ${{ github.workspace }}\staging\starship-daemon-fork.exe
+          STARSHIP_DAEMON_TEST_CLIENT_DLL: ${{ github.workspace }}\staging\StarshipDaemon.Client.dll
+        run: |
+          $pluginPath = Join-Path $env:RUNNER_TEMP 'pester-5'
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted -ErrorAction SilentlyContinue
+          Save-Module -Name Pester -RequiredVersion 5.7.1 -Path $pluginPath -Repository PSGallery -Force
+          Import-Module (Join-Path $pluginPath 'Pester\5.7.1\Pester.psd1')
+          $config = New-PesterConfiguration
+          $config.Run.Path = 'tests/starship-daemon.Tests.ps1'
+          $config.Run.Exit = $true
+          $config.Output.Verbosity = 'Detailed'
+          Invoke-Pester -Configuration $config
+      - name: Package and checksum
+        shell: pwsh
+        run: |
+          $zip = "starship-daemon-$env:GITHUB_REF_NAME.zip"
+          Compress-Archive -Path staging/* -DestinationPath $zip
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+
+          $zipHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText(
+            (Join-Path $PWD 'SHA256SUMS.txt'),
+            "$zipHash  $zip`n",
+            $utf8)
+
+          $lines = Get-ChildItem staging -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          [System.IO.File]::WriteAllText(
+            (Join-Path $PWD 'SHA256SUMS-extracted.txt'),
+            (($lines -join "`n") + "`n"),
+            $utf8)
       - uses: softprops/action-gh-release@v2
         with:
-          files: starship-daemon-${{ github.ref_name }}.zip
+          files: |
+            starship-daemon-${{ github.ref_name }}.zip
+            SHA256SUMS.txt
+            SHA256SUMS-extracted.txt

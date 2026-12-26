@@ -1,3 +1,8 @@
 target/
-# compiled StarshipFrame helper DLL generated next to the module
-StarshipFrame-*.dll
+client/bin/
+client/obj/
+client/publish/
+tests/client/bin/
+tests/client/obj/
+publish/
+TestResults/

@@ -18,10 +18,11 @@ $targetDir = if ($env:STARSHIP_BENCH_DIR) {
 } else {
     $PSScriptRoot
 }
+$targetDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($targetDir)
 $daemon = $env:STARSHIP_DAEMON_PATH
 $daemonFork = $env:STARSHIP_DAEMON_PATH_FORK
 $cfg = $env:STARSHIP_CONFIG
-$modulePath = "$PSScriptRoot\..\starship-daemon.psm1"
+$sourceModule = Join-Path $PSScriptRoot '..\starship-daemon.psm1'
 
 $Warmup = 15; $Samples = 200
 $script:spawned = @()
@@ -63,7 +64,12 @@ function Measure-Prompt {
         [scriptblock]                      $PostWarmup = {},
         [scriptblock]                      $PostSamples = {}
     )
-    1..$Warmup | ForEach-Object { & $Action | Out-Null }
+    1..$Warmup | ForEach-Object {
+        $warmResult = & $Action
+        if ($NullMarker -and [string]$warmResult -eq $NullMarker) {
+            throw "FAIL: fallback during warmup ($Label)"
+        }
+    }
     if ($PostWarmup) {
         & $PostWarmup
     }
@@ -73,11 +79,10 @@ function Measure-Prompt {
         $sw.Restart()
         $r = & $Action
         $sw.Stop()
-        if ($NullMarker) {
-            if ([string]$r -eq $NullMarker) {
-                $nulls++
-            }
-        } elseif (-not $r) {
+        if ($NullMarker -and [string]$r -eq $NullMarker) {
+            throw "FAIL: fallback during samples ($Label)"
+        }
+        if (-not $NullMarker -and -not $r) {
             $nulls++
         }
         $sw.Elapsed.TotalMilliseconds
@@ -138,6 +143,30 @@ if ($resolvedDaemonFork) {
     $variants += @{ label = "fork + cache";    cache = 1; exe = $resolvedDaemonFork }
 }
 
+$benchStage = $null
+$modulePath = $null
+if ($variants.Count) {
+    $clientDll = if ($env:STARSHIP_CLIENT_DLL) {
+        $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:STARSHIP_CLIENT_DLL)
+    } else {
+        Join-Path $PSScriptRoot '..\client\publish\StarshipDaemon.Client.dll'
+    }
+    if (-not (Test-Path -LiteralPath $clientDll -PathType Leaf)) {
+        throw "Client DLL not found at '$clientDll'. Run: dotnet publish client\StarshipDaemon.Client.csproj -c Release -r win-x64 --self-contained false -p:PublishReadyToRun=true -o client\publish"
+    }
+    $benchStageRoot = Join-Path ([System.IO.Path]::GetTempPath()) 'starship-daemon-bench-stages'
+    if (Test-Path -LiteralPath $benchStageRoot) {
+        Get-ChildItem -LiteralPath $benchStageRoot -Directory |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $null = New-Item -ItemType Directory -Path $benchStageRoot -Force
+    $benchStage = Join-Path $benchStageRoot ("run-" + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $benchStage -Force
+    Copy-Item -LiteralPath (Resolve-Path -LiteralPath $sourceModule).ProviderPath -Destination (Join-Path $benchStage 'starship-daemon.psm1') -Force
+    Copy-Item -LiteralPath (Resolve-Path -LiteralPath $clientDll).ProviderPath -Destination (Join-Path $benchStage 'StarshipDaemon.Client.dll') -Force
+    $modulePath = Join-Path $benchStage 'starship-daemon.psm1'
+}
+
 function Invoke-SubprocessBaseline {
     $exe = (Get-Command starship -CommandType Application -ErrorAction SilentlyContinue).Source
     if (-not $exe) {
@@ -180,21 +209,22 @@ function Invoke-IPCBenchmarks {
 
         Remove-Module starship-daemon -ErrorAction SilentlyContinue
         $mod = Import-Module $modulePath -DisableNameChecking -Force -PassThru
+        [StarshipDaemon.Client.PromptClient]::ResetSession()
 
-        if (& $mod { $script:DaemonDown }) {
+        if ([StarshipDaemon.Client.PromptClient]::IsLatchedDown) {
             throw "FAIL: latched after import ($($v.label))"
         }
 
-        $probe = & $mod { Get-StarshipPrompt -ExitCode 0 -Keymap '' -Width 80 }
-        if (-not $probe) {
-            throw "FAIL: Get-StarshipPrompt returned null on first call ($($v.label))"
+        $fallback = "PS $((Get-Location).ProviderPath)> "
+        $probe = prompt
+        if ($probe -eq $fallback -or [StarshipDaemon.Client.PromptClient]::IsLatchedDown) {
+            throw "FAIL: prompt fell back on first call ($($v.label))"
         }
 
-        $fallback = "PS $((Get-Location).ProviderPath)> "
-        $checkWarmup = { if (& $mod { $script:DaemonDown }) {
+        $checkWarmup = { if ([StarshipDaemon.Client.PromptClient]::IsLatchedDown) {
                 throw "FAIL: latched during warmup ($($v.label))"
             } }
-        $checkSamples = { if (& $mod { $script:DaemonDown }) {
+        $checkSamples = { if ([StarshipDaemon.Client.PromptClient]::IsLatchedDown) {
                 throw "FAIL: daemon-down latch was thrown during samples ($($v.label))"
             } }
 
@@ -225,6 +255,8 @@ try {
 } finally {
     Stop-TestDaemons
     Remove-Module starship-daemon -ErrorAction SilentlyContinue
+    # The unique stage cannot be deleted while this process holds the client DLL.
+    # The next run removes stale stages before loading its own copy.
     foreach ($n in $origEnv.Keys) {
         if ($null -eq $origEnv[$n]) {
             Remove-Item "Env:$n" -ErrorAction SilentlyContinue
